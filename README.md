@@ -12,12 +12,12 @@ Development runs in Docker. The host only needs Docker with Compose and Bash. Lo
 
 #### Saved Felicity invite link
 
-[Invite Felicity to a server](https://discord.com/oauth2/authorize?client_id=690681378718613615&permissions=8934609227072&integration_type=0&scope=bot+applications.commands)
+[Invite Felicity to a server](https://discord.com/oauth2/authorize?client_id=690681378718613615&permissions=9261026741568&integration_type=0&scope=bot+applications.commands)
 
 - Application ID: `690681378718613615`
 - Felicity serves **every server it has been added to**; no server ID is configured. Development currently uses **Notifs**.
 - The saved invite includes `bot` and `applications.commands`; only the `bot` scope is needed for message commands.
-- Saved permission bitfield: `8934609227072` (includes Connect and Speak for possible future voice functionality; playback is not implemented).
+- Saved permission bitfield: `9261026741568` (includes Connect and Speak for possible future voice functionality; playback is not implemented). It adds **Create Public Threads**, **Send Messages in Threads** and **Manage Threads** to the previous `8934609227072` for [Dispatch chat threads](#dispatch-chat-threads-and-the-agent-api). Already-invited servers keep their old permissions: re-open the invite link while signed in as a server manager, or grant those three permissions to Felicity's role by hand.
 - This is an invite URL, not a bot token. To let anyone outside the application team invite Felicity, enable **Public Bot** under Bot → Authorization Flow. Otherwise, open the link while signed into the application owner's account. Keep Installation → Install Link set to **None**.
 
 #### Developer Portal setup
@@ -27,7 +27,7 @@ In the [Discord Developer Portal](https://discord.com/developers/applications):
 1. Create an application and bot; copy the **application ID** and **bot token**. Use a dedicated development application, not your personal user token.
 2. Enable **Message Content Intent** under Bot → Privileged Gateway Intents. No presence or member intent is needed.
 3. In OAuth2 → URL Generator, select `bot`.
-4. Grant the bot **View Channels**, **Read Message History**, **Send Messages**, **Attach Files**, **Create Expressions**, and **Manage Expressions**. Also grant **Send Messages in Threads** to reply to prefix commands inside threads. Voice-channel chat additionally requires **Connect**; normal text channels do not. Do not grant Administrator.
+4. Grant the bot **View Channels**, **Read Message History**, **Send Messages**, **Attach Files**, **Create Expressions**, and **Manage Expressions**. Also grant **Send Messages in Threads** to reply to prefix commands inside threads. Dispatch chat threads additionally need **Create Public Threads**, **Add Reactions** and **Manage Threads** (Discord requires Manage Threads to delete a thread, even one Felicity created). Voice-channel chat additionally requires **Connect**; normal text channels do not. Do not grant Administrator.
 5. Invite it to your test server. Enable Discord Developer Mode, then copy the server ID.
 
 The app requests guild, expression, message, message-content and reaction intents. Message Content access applies to historical HTTP responses too. Discord may require approval/review as the app grows.
@@ -65,7 +65,7 @@ Message commands work immediately after startup; no command registration is need
 
 ## Message commands
 
-Replies are ordinary, public messages in the invoking channel—not ephemeral. **All commands are available to any member in any server the bot has joined**, including emoji removal/swaps and history scans. There are no application-level role or caller-permission checks. Discord still enforces the bot’s own permissions. Bot/webhook messages are ignored and cannot trigger commands.
+Replies are ordinary, public messages in the invoking channel—not ephemeral. **All commands are available to any member in any server the bot has joined**, including emoji removal/swaps and history scans. There are no application-level role or caller-permission checks. The single documented exception is `!dispatch` (below), which drives an agent on the owner's machine and is therefore restricted to the hard-coded owner. Discord still enforces the bot’s own permissions. Bot/webhook messages are ignored and cannot trigger commands.
 
 | Command                            | Behavior                                                                                                                                |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -107,6 +107,28 @@ Typing begins at the first streamed text/reasoning token. Responses are AI text 
 The AI’s **only tool** is optional `web_search` through **Exa via Umans**, matching Dispatch; supply `UMANS_API_KEY` to enable it. No Firecrawl, shell, file, Discord-action, scrape/crawl or AI-callable image tools. Only the final assistant text is posted, not intermediate search prose or tool results.
 
 Set `LOGFARE_API_KEY` in the ignored environment; `AI_CHAT_ENABLED=false` disables the feature. **Logfare logs prompts and responses** and applies fair-use limits. Directed chat bodies (including quoted reply text, its sender details and Discord image attachment URLs), sender IDs/names and timestamps are now persisted in a separate `ai.sqlite`; analytics still do not store channel transcripts. `!ai clear` erases local context, not public Discord messages or provider logs. See [AI chat operations/privacy](docs/ai-chat.md) for exact triggers, compaction, configuration and tests. Production needs its own environment configuration; this change does not deploy or start the bot.
+
+### Dispatch chat threads and the agent API
+
+Off by default (`AGENT_API_ENABLED=false`). When enabled, Felicity exposes a small REST API on port **27431**, published **only on xenifse1's Tailscale address** (`100.102.55.49`), so Dispatch agents on the tailnet can search servers/channels, read messages, send (never pinging anyone), edit her own messages, react and show typing. Requests need `Authorization: Bearer <token>`; Felicity stores only the token's SHA-256 (`AGENT_API_TOKEN_SHA256`). The same API lets the Dispatch `discord-bridge` plugin mirror a Discord thread with an existing Dispatch conversation, both ways. The full contract is in [docs/agent-api.md](docs/agent-api.md).
+
+```text
+!dispatch open <conversation id or prefix> [count]
+!dispatch stop
+!dispatch close
+!dispatch allow @user
+!dispatch revoke @user
+!dispatch participants
+```
+
+- **Restricted mode.** Only the owner (Discord user `121809694691033089`, hard-coded in `src/agent/owner.ts`) can open, close, allow and revoke. Anyone else who uses `!dispatch` or posts in a chat thread gets "Restricted mode is currently enabled, so I'll only listen to messages from my owner." (at most once per person per thread every five minutes). Nothing they write is forwarded, stored or counted. This is a deliberate exception to Felicity's no-permission-gates rule: a chat thread drives a full-power agent with shell access.
+- **Participants.** In an open chat thread the owner can `!dispatch allow @user` (several mentions or IDs at once) to let someone chat there too, and `!dispatch revoke @user` to undo it. Their messages are forwarded with their name attached so the agent knows who is speaking. Participants can also `!dispatch stop` and `!dispatch participants`, but can't open, close, allow or revoke. The allowlist belongs to that one thread; bots can't be allowed.
+- `!dispatch open` (in a text or announcement channel) creates a public thread on the command message, attached to an **existing** Dispatch conversation, posts a header with its short id, model and cwd, then replays the last `count` Discord messages of its history (default 20, max 300; replay is paced at about one message per 1.5 s). If the conversation is already open in a connected thread, Felicity links to that thread instead. Creating new Dispatch conversations from Discord is not supported.
+- In an open chat thread, **every** message from the owner or a participant goes to Dispatch (a new turn, or a queued steer if one is running). Felicity's own commands, emoji analytics and AI chat never run there.
+- If Dispatch isn't connected (it long-polls Felicity; offline means no poll within about 35 s), Felicity replies "Dispatch is offline — your message was not sent." Nothing is queued.
+- `!dispatch close` stops relaying; the Dispatch conversation itself is untouched. Felicity posts a message pre-reacted with ❌; when the owner reacts ❌ the thread is deleted. Closing the conversation's tab in Dispatch disconnects the thread the same way. Re-attach later with `!dispatch open <id>` in a channel.
+
+Chat state lives in `agent.sqlite`. Felicity paces Discord writes per thread (≥ 1.1 s apart) and globally (≤ 10/s) so a busy agent can't trip rate limits; output may arrive late during bursts but in order. See [deployment](docs/deployment.md) for enabling it.
 
 ### OpenAI reset and feature notifications
 
@@ -182,6 +204,7 @@ Persistent files inside the container:
 ```text
 /app/data/
   felicity.sqlite       # image blobs, aliases, ID history, counts, operation journal, cursors
+  agent.sqlite          # Dispatch chat threads, participants, bridge events (only if enabled)
   emojis/<sha256>.png   # or .gif
   metadata/<guild>-<emoji>.json
   health.json          # readiness heartbeat for the production healthcheck
@@ -221,6 +244,7 @@ The source is bind-mounted; `tsx watch` reloads on changes. npm dependencies/cac
 src/
   config.ts            # Value-free environment validation errors
   index.ts             # Client lifecycle, events, shutdown
+  agent/               # Tailnet-only REST API for Dispatch: auth, routes, pacing, chat store
   discord/             # Message command handlers, shared context and ingestion
   emoji/               # Archive, swaps, public image/7TV imports, conversion, parsing
   history/             # Resumable, cancellable history backfill

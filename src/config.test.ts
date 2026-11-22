@@ -107,3 +107,32 @@ it('uses the Umans key only for optional Exa search, never as the chat credentia
     }).ai?.searchApiKey,
   ).toBeUndefined();
 });
+
+it('keeps the agent API off unless enabled with a valid token hash', () => {
+  const hash = 'ab'.repeat(32);
+  expect(loadConfig(valid).agentApi).toBeUndefined();
+  expect(loadConfig(valid).agentApiProblem).toBeUndefined();
+  expect(
+    loadConfig({ ...valid, AGENT_API_TOKEN_SHA256: hash }).agentApi,
+  ).toBeUndefined();
+  const missing = loadConfig({ ...valid, AGENT_API_ENABLED: 'true' });
+  expect(missing.agentApi).toBeUndefined();
+  expect(missing.agentApiProblem).toMatch(/AGENT_API_TOKEN_SHA256/);
+  const malformed = loadConfig({
+    ...valid,
+    AGENT_API_ENABLED: 'true',
+    AGENT_API_TOKEN_SHA256: 'not-a-hash',
+  });
+  expect(malformed.agentApi).toBeUndefined();
+  expect(malformed.agentApiProblem).not.toContain('not-a-hash');
+  const enabled = loadConfig({
+    ...valid,
+    AGENT_API_ENABLED: 'true',
+    AGENT_API_TOKEN_SHA256: hash.toUpperCase(),
+  }).agentApi;
+  expect(enabled).toMatchObject({ host: '0.0.0.0', port: 27431 });
+  expect(enabled?.tokenSha256.toString('hex')).toBe(hash);
+  expect(() => loadConfig({ ...valid, AGENT_API_PORT: '70000' })).toThrow(
+    'AGENT_API_PORT',
+  );
+});

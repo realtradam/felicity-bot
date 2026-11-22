@@ -4,37 +4,39 @@
 
 Use the executable scripts in `bin/`; do not invoke Compose directly. They select the project name/file and explicitly load the project-root `.env` when present, otherwise using an empty env file. Compose parses the file; it is never sourced as shell code. Scripts use Bash strict mode. Those accessing gopass set `GPG_TTY` when a terminal is available.
 
-| Script                 | Purpose                                                                     |
-| ---------------------- | --------------------------------------------------------------------------- |
-| `bin/setup`            | Build development image, install locked dependencies in named volume        |
-| `bin/up`               | Load local `.env` (or gopass fallback); start with live reload              |
-| `bin/down`             | Stop services; retain volumes                                               |
-| `bin/logs`             | Follow logs                                                                 |
-| `bin/check`            | Typecheck, lint, verify formatting                                          |
-| `bin/test`             | Vitest; passes additional arguments to the test runner                      |
-| `bin/build`            | Compile JS to bind-mounted `dist/`                                          |
-| `bin/image-build`      | Build production image tagged `felicity-bot:local`                          |
-| `bin/shell`            | Open a shell in the development container                                   |
-| `bin/format`           | Apply Prettier                                                              |
-| `bin/audit`            | Audit installed dependencies                                                |
-| `bin/validate-compose` | Validate both Compose files without credentials                             |
-| `bin/data-backup PATH` | Back up stopped development data volume to a new archive                    |
-| `bin/smoke`            | Test production image offline: non-root, SQLite, writable storage, commands |
-| `bin/ci`               | Install, check, test, compile, build production image                       |
-| `bin/dev_secrets`      | Prompt/store missing development token                                      |
-| `bin/prod_secrets`     | Prompt/store separate production token, emit deployment env to stdout       |
+| Script                 | Purpose                                                                                                                                            |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bin/setup`            | Build development image, install locked dependencies in named volume                                                                               |
+| `bin/up`               | Load local `.env` (or gopass fallback); start with live reload                                                                                     |
+| `bin/down`             | Stop services; retain volumes                                                                                                                      |
+| `bin/logs`             | Follow logs                                                                                                                                        |
+| `bin/check`            | Typecheck, lint, verify formatting                                                                                                                 |
+| `bin/test`             | Vitest; passes additional arguments to the test runner                                                                                             |
+| `bin/build`            | Compile JS to bind-mounted `dist/`                                                                                                                 |
+| `bin/image-build`      | Build production image tagged `felicity-bot:local`                                                                                                 |
+| `bin/shell`            | Open a shell in the development container                                                                                                          |
+| `bin/format`           | Apply Prettier                                                                                                                                     |
+| `bin/audit`            | Audit installed dependencies                                                                                                                       |
+| `bin/validate-compose` | Validate both Compose files without credentials; assert the agent API port is only on 127.0.0.1 (dev) / the Tailscale IP (prod) and off by default |
+| `bin/data-backup PATH` | Back up stopped development data volume to a new archive                                                                                           |
+| `bin/smoke`            | Test production image offline: non-root, SQLite, writable storage, commands                                                                        |
+| `bin/ci`               | Install, check, test, compile, build production image                                                                                              |
+| `bin/dev_secrets`      | Prompt/store missing development token                                                                                                             |
+| `bin/prod_secrets`     | Prompt/store separate production token, emit deployment env to stdout                                                                              |
 
 The first `bin/setup` may download Node and native build tools into the Docker image. Nothing is installed system-wide on the host. Development and production run as the image's `node` user (UID 1000); bind-mounted source must be readable/writable accordingly.
 
 ## Configuration
 
-| Variable             | Required?      | Meaning                                                      |
-| -------------------- | -------------- | ------------------------------------------------------------ |
-| `DISCORD_TOKEN`      | Runtime/deploy | Bot token from local `.env`, environment, or gopass fallback |
-| `DISCORD_CLIENT_ID`  | Runtime/deploy | Discord application ID                                       |
-| `DATA_DIR`           | No             | Defaults to `./data`; Compose uses `/app/data`               |
-| `PREVIEW_CACHE_SIZE` | No             | App-preview LRU limit, default 100, allowed 10–2,000         |
-| `LOG_LEVEL`          | No             | `info` by default; Pino levels including `silent` supported  |
+| Variable                 | Required?      | Meaning                                                               |
+| ------------------------ | -------------- | --------------------------------------------------------------------- |
+| `DISCORD_TOKEN`          | Runtime/deploy | Bot token from local `.env`, environment, or gopass fallback          |
+| `DISCORD_CLIENT_ID`      | Runtime/deploy | Discord application ID                                                |
+| `DATA_DIR`               | No             | Defaults to `./data`; Compose uses `/app/data`                        |
+| `PREVIEW_CACHE_SIZE`     | No             | App-preview LRU limit, default 100, allowed 10–2,000                  |
+| `LOG_LEVEL`              | No             | `info` by default; Pino levels including `silent` supported           |
+| `AGENT_API_ENABLED`      | No             | `true` starts the Dispatch agent API and `!dispatch`; default `false` |
+| `AGENT_API_TOKEN_SHA256` | With the API   | 64-hex SHA-256 of the bearer token (never the token itself)           |
 
 Optional notification configuration: `AI_GATEWAY_API_KEY` (or legacy `VERCEL_TOKEN`) supplies the existing free-tier AI Gateway key; `OPENAI_RESET_ENABLED=false` disables monitoring. Never print/commit keys or enable auto-recharge for this feature. See [OpenAI notifications](openai-notifications.md) for the $0.05 lifetime local credit cap, fixed model, source limits, subscription commands and confidence semantics.
 
@@ -49,6 +51,14 @@ Local development uses a git-ignored `.env` with owner-only permissions (`chmod 
 See [AI chat](ai-chat.md) for commands, first-token typing, per-channel history/100k compaction, TTFT/TPS metrics, bedtime errors, provider logging and limitations. The separate `ai.sqlite` contains directed message text, sender metadata, summary, settings and output reply IDs, so whole-directory backups now contain private conversation content. `!ai clear` does not erase provider logs, Discord messages or backups. Ordinary channel messages are still not collected as transcripts.
 
 `bin/ai-smoke` makes a real provider chat/image request without connecting to Discord or touching stored history; normal `bin/test`, `bin/check` and `bin/build` remain offline. Never run two Discord-connected bot instances on the same token for a UI test.
+
+## Dispatch agent API and chat threads
+
+Off unless `AGENT_API_ENABLED=true` **and** `AGENT_API_TOKEN_SHA256` holds a valid 64-hex hash; an enabled flag with a bad hash logs a warning and stays off. Port 27431 is published on `127.0.0.1` in development and on xenifse1's Tailscale IP in production. All requests need the bearer token; only its hash is configured, compared in constant time, never logged. See [agent-api.md](agent-api.md) for the REST contract and the `!dispatch` commands.
+
+`agent.sqlite` (WAL, schema 1) holds chat threads, per-thread participants, the bridge event feed (including the raw text of forwarded messages, pruned seven days after acknowledgement), the acked cursor and 24-hour send idempotency keys. It is created only when the feature is enabled. Back it up with the data volume.
+
+Testing the bridge live means running a Discord-connected Felicity; follow the single-instance rule in [AGENTS.md](../AGENTS.md). Offline checks (`bin/test`, `bin/check`, `bin/build`, `bin/smoke`, `bin/validate-compose`) cover the API with an in-memory Discord fake and never log in.
 
 ## Persistence and backup
 

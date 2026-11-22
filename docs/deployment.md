@@ -1,6 +1,6 @@
 # Felicity on Dokploy — one service
 
-Deploy the **bot repository** (`git@github.com:realtradam/felicity-bot.git`) as a single Docker Compose service on Dokploy. No image host, Nginx, domain, inbound port or cross-service Docker network is needed.
+Deploy the **bot repository** (`git@github.com:realtradam/felicity-bot.git`) as a single Docker Compose service on Dokploy. No image host, Nginx, domain or cross-service Docker network is needed. The only inbound port is the optional, tailnet-only agent API (below).
 
 ## Repository and build
 
@@ -34,7 +34,22 @@ The bot serves every server it has been added to, so there is no server ID to co
 
 Use a separate Discord application/token for production when practical. Configure the bot's own Discord permissions and Message Content Intent as described in the README. Application preview emojis need no new server permission and do not use server slots. No application-level caller role/permission checks exist.
 
-Do not set the retired `IMAGE_STORE_URL`, `IMAGE_STORE_TOKEN`, or `IMAGE_PUBLIC_URL` variables. They are no longer read. No external Docker bridge network needs creating. Do not add a public domain or host ports for the bot.
+Do not set the retired `IMAGE_STORE_URL`, `IMAGE_STORE_TOKEN`, or `IMAGE_PUBLIC_URL` variables. They are no longer read. No external Docker bridge network needs creating. Do not add a public domain or any other host ports for the bot.
+
+## Optional Dispatch agent API (port 27431, tailnet only)
+
+This is Felicity's **first listening port**. `docker-compose.prod.yml` publishes it **only** on xenifse1's Tailscale address, `100.102.55.49:27431`, never on `0.0.0.0` or a public interface; `bin/validate-compose` fails if that changes. Do not add a Dokploy domain or Traefik route for it. The listener only starts when both of these are set in Dokploy's environment:
+
+```dotenv
+AGENT_API_ENABLED=true
+AGENT_API_TOKEN_SHA256=<64-hex SHA-256 of the bearer token>
+```
+
+Without them (the default) nothing listens, `!dispatch` tells the owner the feature is off, and nothing else changes. Generate the token on a trusted machine (`openssl rand -hex 32`), put only its hash in Dokploy (`printf %s "$TOKEN" | sha256sum`), and give the token itself to Dispatch (`FELICITY_API_URL=http://100.102.55.49:27431`, `FELICITY_API_TOKEN=…` in `/etc/dispatch/env`). Never commit or log either. To rotate, change the hash and redeploy. To kill the bridge, set `AGENT_API_ENABLED=false` and redeploy.
+
+Docker binds the published port to the Tailscale IP when the container starts. If `tailscaled` isn't up yet (e.g. right after a reboot of xenifse1), container start fails with "cannot assign requested address" until `restart: unless-stopped` retries succeed. Check `docker ps` after reboots.
+
+Chat threads need **Create Public Threads**, **Send Messages in Threads**, **Add Reactions** and **Manage Threads** in the channels where they are used (see the README's invite bitfield). Chat state is in `agent.sqlite` on the same `bot_data` volume; back it up with the rest. The full contract is in [agent-api.md](agent-api.md).
 
 ## Optional OpenAI notifications
 
