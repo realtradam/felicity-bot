@@ -12,6 +12,8 @@ export function createLogger(level: string) {
       'LOGFARE_API_KEY',
       'UMANS_API_KEY',
       'searchApiKey',
+      'AGENT_API_TOKEN_SHA256',
+      'tokenSha256',
       'authorization',
       'headers.authorization',
     ],

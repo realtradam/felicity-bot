@@ -3,10 +3,25 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 # Never read .env, expand real credentials, print rendered config or start services.
-for spec in 'docker-compose.yml felicity-dev' 'docker-compose.prod.yml felicity-prod'; do
-  read -r file project <<< "$spec"
+render() {
+  local file="$1" project="$2"
   env -i PATH="$PATH" HOME="$HOME" \
     DISCORD_TOKEN=validation-only DISCORD_CLIENT_ID=123456789012345678 \
-    docker compose --env-file /dev/null -p "$project" -f "$ROOT/$file" config --quiet
+    docker compose --env-file /dev/null -p "$project" -f "$ROOT/$file" config
+}
+fail() { printf 'Compose validation failed: %s\n' "$1" >&2; exit 1; }
+
+for spec in 'docker-compose.yml felicity-dev 127.0.0.1' 'docker-compose.prod.yml felicity-prod 100.102.55.49'; do
+  read -r file project host_ip <<< "$spec"
+  # Rendered with placeholders only; kept in memory and never printed.
+  rendered="$(render "$file" "$project")"
+  # The agent API port is the only published port, bound to one address (never 0.0.0.0).
+  published="$(grep -c 'published:' <<< "$rendered" || true)"
+  [[ "$published" == 1 ]] || fail "$file must publish exactly one port (found $published)"
+  [[ "$rendered" == *"host_ip: $host_ip"* ]] || fail "$file must bind the agent API to $host_ip only"
+  [[ "$rendered" == *'target: 27431'* && "$rendered" == *'published: "27431"'* ]] \
+    || fail "$file must publish container port 27431 as 27431"
+  # Off unless explicitly enabled in the deployment environment.
+  [[ "$rendered" == *'AGENT_API_ENABLED: "false"'* ]] || fail "$file must default AGENT_API_ENABLED to false"
 done
-printf 'Development/production Compose validated offline with placeholders only.\n'
+printf 'Development/production Compose validated offline with placeholders only (agent API off by default; port 27431 on 127.0.0.1 dev / 100.102.55.49 prod).\n'

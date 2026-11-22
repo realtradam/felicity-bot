@@ -27,6 +27,8 @@ import { NotificationStore } from './notifications/store.js';
 import { GatewayClassifier } from './notifications/gateway.js';
 import { FxTwitterSource } from './notifications/source.js';
 import { OpenAIResetMonitor } from './notifications/monitor.js';
+import { startAgent } from './agent/index.js';
+import { DispatchChat, dispatchDisabled } from './discord/dispatch-chat.js';
 
 async function main() {
   const config = loadConfig();
@@ -69,6 +71,21 @@ async function main() {
         )
       : undefined;
   const controller = new AbortController();
+  if (config.agentApiProblem) logger.warn(config.agentApiProblem);
+  // A broken agent database must not take the rest of Felicity down.
+  const agent = config.agentApi
+    ? await startAgent({
+        config: config.agentApi,
+        client,
+        dataDir: config.dataDir,
+        logger,
+        signal: controller.signal,
+      }).catch((error: unknown) => {
+        logger.error(errorDetails(error), 'Dispatch chat bridge unavailable');
+        return undefined;
+      })
+    : undefined;
+  const dispatchChat = agent ? new DispatchChat(agent.chats) : undefined;
   const tasks = new Set<Promise<void>>();
   const notifications = new DiscordNotifications(
     client,
@@ -144,13 +161,20 @@ async function main() {
   );
   client.on(Events.MessageCreate, (message) => {
     if (stopping) return;
-    try {
-      ingestMessage(db, message);
-    } catch (error) {
-      logger.error(errorDetails(error), 'Message ingestion failed');
+    // Chat threads relay to Dispatch only: no analytics, commands or AI chat there.
+    const chatThread = dispatchChat?.isChatThread(message.channelId) ?? false;
+    if (!chatThread) {
+      try {
+        ingestMessage(db, message);
+      } catch (error) {
+        logger.error(errorDetails(error), 'Message ingestion failed');
+      }
     }
     run(async () => {
       try {
+        if (dispatchChat) {
+          if (await dispatchChat.handle(message)) return;
+        } else if (await dispatchDisabled(message)) return;
         if (await handleMessageCommand(message, context)) return;
         if (ai) await ai.handle(message, controller.signal);
         else await aiDisabled(message);
@@ -175,6 +199,7 @@ async function main() {
   // Serial REST refreshes avoid relying on cached counts for old/partial messages.
   const refreshes = new Map<string, Promise<void>>();
   const refresh = (channelId: string, messageId: string) => {
+    if (dispatchChat?.isChatThread(channelId)) return;
     run(async () => {
       const previous = refreshes.get(messageId) ?? Promise.resolve();
       const next = previous
@@ -201,25 +226,36 @@ async function main() {
   client.on(Events.MessageUpdate, (_old, message) =>
     refresh(message.channelId, message.id),
   );
-  client.on(Events.MessageReactionAdd, (reaction) =>
-    refresh(reaction.message.channelId, reaction.message.id),
-  );
+  client.on(Events.MessageReactionAdd, (reaction, user) => {
+    if (dispatchChat && !stopping && !user.bot)
+      run(async () => {
+        await dispatchChat.onReaction(
+          reaction.message.id,
+          user.id,
+          reaction.emoji.name,
+        );
+      });
+    refresh(reaction.message.channelId, reaction.message.id);
+  });
   client.on(Events.GuildDelete, (guild) => {
     if (!stopping) {
       notificationStore.removeGuild(guild.id);
       ai?.removeGuild(guild.id);
+      dispatchChat?.guildRemoved(guild.id);
     }
   });
   client.on(Events.ChannelDelete, (channel) => {
     if (!stopping) {
       notificationStore.removeChannel(channel.id);
       ai?.removeChannel(channel.id);
+      dispatchChat?.channelDeleted(channel.id);
     }
   });
   client.on(Events.ThreadDelete, (thread) => {
     if (!stopping) {
       notificationStore.removeChannel(thread.id);
       ai?.removeChannel(thread.id);
+      dispatchChat?.threadDeleted(thread.id);
     }
   });
   client.on(Events.MessageReactionRemove, (reaction) =>
@@ -261,6 +297,7 @@ async function main() {
     forceExit.unref();
     await client.destroy();
     await Promise.allSettled([...tasks]);
+    await agent?.close();
     chatStore?.close();
     notificationStore.close();
     db.close();

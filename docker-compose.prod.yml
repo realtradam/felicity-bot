@@ -18,8 +18,15 @@ services:
       OPENAI_RESET_ENABLED: ${OPENAI_RESET_ENABLED:-true}
       AI_GATEWAY_API_KEY: ${AI_GATEWAY_API_KEY:-}
       VERCEL_TOKEN: ${VERCEL_TOKEN:-}
+      # Bridge for Dispatch agents. Only the token's SHA-256 is configured here.
+      AGENT_API_ENABLED: ${AGENT_API_ENABLED:-false}
+      AGENT_API_TOKEN_SHA256: ${AGENT_API_TOKEN_SHA256:-}
       PREVIEW_CACHE_SIZE: ${PREVIEW_CACHE_SIZE:-100}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+    # Dispatch agent API (docs/agent-api.md): off by default. Published ONLY on xenifse1's
+    # Tailscale address, never on 0.0.0.0. Needs tailscaled up before the container starts.
+    ports:
+      - '100.102.55.49:27431:27431'
     volumes:
       - bot_data:/app/data
     security_opt:

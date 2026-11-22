@@ -51,6 +51,9 @@ export function parseMessageCommand(
 const help = [
   '!help · show all message commands',
   '',
+  '### !dispatch',
+  '!dispatch help · Dispatch chat threads (owner only)',
+  '',
   '### !ai / !image',
   '!ai help · chat, channel models and history controls',
   '!image help · image models and generation',

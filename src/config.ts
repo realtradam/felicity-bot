@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import { parseTokenHash } from './agent/auth.js';
 
 const snowflake = z.string().regex(/^\d{17,20}$/);
 const schema = z.object({
@@ -11,6 +12,10 @@ const schema = z.object({
   OPENAI_RESET_ENABLED: z.enum(['true', 'false']).default('true'),
   AI_GATEWAY_API_KEY: z.string().trim().optional(),
   VERCEL_TOKEN: z.string().trim().optional(),
+  AGENT_API_ENABLED: z.enum(['true', 'false']).default('false'),
+  AGENT_API_TOKEN_SHA256: z.string().trim().optional(),
+  AGENT_API_HOST: z.string().trim().min(1).default('0.0.0.0'),
+  AGENT_API_PORT: z.coerce.number().int().min(1).max(65535).default(27431),
   PREVIEW_CACHE_SIZE: z.coerce.number().int().min(10).max(2000).default(100),
   DATA_DIR: z.string().min(1).default('./data'),
   LOG_LEVEL: z
@@ -27,6 +32,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     ];
     throw new Error(`Missing or invalid configuration: ${keys.join(', ')}`);
   }
+  const tokenSha256 = parseTokenHash(result.data.AGENT_API_TOKEN_SHA256);
+  const agentEnabled = result.data.AGENT_API_ENABLED === 'true';
   const gatewayKey = result.data.AI_GATEWAY_API_KEY || result.data.VERCEL_TOKEN;
   return {
     ai:
@@ -41,6 +48,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
         result.data.OPENAI_RESET_ENABLED === 'true' && Boolean(gatewayKey),
       apiKey: gatewayKey,
     },
+    // Off by default (pushes to main auto-deploy). Needs both the flag and a valid hash.
+    agentApi:
+      agentEnabled && tokenSha256
+        ? {
+            host: result.data.AGENT_API_HOST,
+            port: result.data.AGENT_API_PORT,
+            tokenSha256,
+          }
+        : undefined,
+    agentApiProblem:
+      agentEnabled && !tokenSha256
+        ? 'AGENT_API_ENABLED=true but AGENT_API_TOKEN_SHA256 is missing or not 64 hex characters; the agent API stays off'
+        : undefined,
     previewCacheSize: result.data.PREVIEW_CACHE_SIZE,
     token: result.data.DISCORD_TOKEN,
     clientId: result.data.DISCORD_CLIENT_ID,
