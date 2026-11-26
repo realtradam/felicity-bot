@@ -58,15 +58,26 @@ export async function startAgent(options: {
   });
   let boards: BoardService | undefined;
   if (config.boardsTokenSha256) {
-    const boardStore = new BoardStore(store.handle);
-    boards = new BoardService({
-      store: boardStore,
-      discord,
-      pacer,
-      files: new BoardFiles(join(options.dataDir, 'board-files'), boardStore),
-      logger: { warn: (details, message) => logger.warn(details, message) },
-    });
-    await boards.start();
+    // FB-3: a board setup failure must not take the Dispatch API down with it.
+    let starting: BoardService | undefined;
+    try {
+      const boardStore = new BoardStore(store.handle);
+      starting = new BoardService({
+        store: boardStore,
+        discord,
+        pacer,
+        files: new BoardFiles(join(options.dataDir, 'board-files'), boardStore),
+        logger: { warn: (details, message) => logger.warn(details, message) },
+      });
+      await starting.start();
+      boards = starting;
+    } catch (error) {
+      starting?.stop();
+      logger.error(
+        errorDetails(error),
+        'Minah boards failed to start; continuing with boards disabled',
+      );
+    }
   }
   const router = createRoutes({
     discord,
@@ -81,7 +92,7 @@ export async function startAgent(options: {
     router,
     ...(boardsRouter ? { boardsRouter } : {}),
     tokenSha256: config.tokenSha256,
-    ...(config.boardsTokenSha256
+    ...(boards && config.boardsTokenSha256
       ? { boardsTokenSha256: config.boardsTokenSha256 }
       : {}),
     logger,

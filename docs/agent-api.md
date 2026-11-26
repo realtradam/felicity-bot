@@ -542,6 +542,9 @@ reference for the Felicity side.
 - The feature is on only when the agent API is on (`AGENT_API_ENABLED=true` with a valid
   `AGENT_API_TOKEN_SHA256`) **and** the boards hash is valid. Otherwise Felicity logs
   `Minah boards disabled: MINAH_BOARDS_TOKEN_SHA256 is missing or not 64 hex characters.`
+- If board setup fails at startup (for example a database or file error), Felicity logs
+  `Minah boards failed to start; continuing with boards disabled` and runs the agent API with
+  boards off. Dispatch chat threads are unaffected.
 - The boards token is **separate**:
   - `/v1/boards/*` accepts only the boards token.
   - `/v1/health` accepts either token.

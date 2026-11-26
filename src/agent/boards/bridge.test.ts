@@ -375,6 +375,67 @@ describe('A1/A4 auth scoping', () => {
   });
 });
 
+describe('FB-3 board setup failure', () => {
+  it('keeps the Dispatch API up with boards disabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'boards-fail-'));
+    const probe = createAgentServer({
+      router: createRoutes({
+        discord: h.discord,
+        chats: h.chats,
+        store: h.store,
+        pacer: new Pacer(),
+        typing: h.typing,
+      }),
+      tokenSha256: sha256(AGENT),
+      logger: { debug: () => {}, warn: () => {}, error: () => {} } as never,
+      signal: new AbortController().signal,
+    });
+    await listen(probe, 0, '127.0.0.1');
+    const { port } = probe.address() as AddressInfo;
+    await closeServer(probe);
+    vi.spyOn(BoardStore.prototype, 'resetPolling').mockImplementation(() => {
+      throw Object.assign(new Error('disk I/O error'), { name: 'SqliteError' });
+    });
+    const logger = createLogger('silent');
+    const errors = vi.spyOn(logger, 'error');
+    const controller = new AbortController();
+    try {
+      const agent = await startAgent({
+        config: {
+          host: '127.0.0.1',
+          port,
+          tokenSha256: sha256(AGENT),
+          boardsTokenSha256: sha256(BOARDS),
+        },
+        client: { isReady: () => false } as unknown as Client,
+        dataDir: dir,
+        logger,
+        signal: controller.signal,
+      });
+      expect(agent.boards).toBeUndefined();
+      expect(agent.chats).toBeDefined();
+      expect(errors).toHaveBeenCalledWith(
+        expect.anything(),
+        'Minah boards failed to start; continuing with boards disabled',
+      );
+      const call = (token: string, path: string) =>
+        fetch(`http://127.0.0.1:${port}${path}`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+      const health = await call(AGENT, '/v1/health');
+      expect(health.status).toBe(200);
+      expect(((await health.json()) as { boards: unknown }).boards).toBeNull();
+      expect((await call(AGENT, '/v1/boards/clients')).status).toBe(404);
+      expect((await call(BOARDS, '/v1/boards/clients')).status).toBe(401);
+      controller.abort();
+      await agent.close();
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('A2 owner gate and commands', () => {
   it('gives non-owners the restricted reply once per 5 minutes and nothing else', async () => {
     await publish();
