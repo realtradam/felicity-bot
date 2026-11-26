@@ -104,6 +104,12 @@ export interface MessageQuery {
 }
 
 /** Everything the agent API and chat service need from Discord, as plain data. */
+export type ChannelProbe =
+  | { state: 'present'; thread: boolean }
+  | { state: 'deleted'; thread: boolean }
+  | { state: 'forbidden' }
+  | { state: 'unknown' };
+
 export interface AgentDiscord {
   ready(): boolean;
   user(): { id: string; username: string } | null;
@@ -140,6 +146,11 @@ export interface AgentDiscord {
   ): Promise<{ threadId: string; url: string }>;
   /** false only when Discord says the thread is gone; undefined when unknown. */
   threadExists(threadId: string): Promise<boolean | undefined>;
+  /**
+   * Resolve a channel bypassing the cache: `deleted` only on Discord 10003/10004,
+   * `forbidden` on 50001/50013, `unknown` on any other failure.
+   */
+  probeChannel(channelId: string): Promise<ChannelProbe>;
   deleteThread(threadId: string): Promise<void>;
 }
 
@@ -668,6 +679,27 @@ export class DiscordAdapter implements AgentDiscord {
       )
         return false;
       return undefined;
+    }
+  }
+
+  async probeChannel(channelId: string): Promise<ChannelProbe> {
+    this.requireReady();
+    const thread =
+      this.client.channels.cache.get(channelId)?.isThread() ?? false;
+    try {
+      const channel = await this.client.channels.fetch(channelId, {
+        force: true,
+      });
+      if (!channel) return { state: 'unknown' };
+      return { state: 'present', thread: channel.isThread() };
+    } catch (error) {
+      if (error instanceof DiscordAPIError) {
+        const code = Number(error.code);
+        if (code === 10003 || code === 10004)
+          return { state: 'deleted', thread };
+        if (code === 50001 || code === 50013) return { state: 'forbidden' };
+      }
+      return { state: 'unknown' };
     }
   }
 

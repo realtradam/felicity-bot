@@ -4,6 +4,7 @@ import type {
   ChannelInfo,
   OutgoingFile,
   SentMessage,
+  ChannelProbe,
 } from '../discord.js';
 import { channelUrl } from '../discord.js';
 import { ApiError, notFound } from '../http.js';
@@ -969,11 +970,11 @@ export class BoardService {
             ),
           );
       } catch (error) {
-        // A6: the channel is gone (Discord 10003 → 404): detach as channel_deleted.
-        if (error instanceof ApiError && error.status === 404) {
-          await this.closeAndEmit(current, 'channel_deleted');
-          throw notFound('Channel not found or not visible to Felicity');
-        }
+        if (
+          error instanceof ApiError &&
+          (error.status === 404 || error.status === 403)
+        )
+          await this.channelFailure(current, error);
         throw error;
       }
       this.store.recordPost(linkId, post.seq, messages, this.now());
@@ -983,6 +984,43 @@ export class BoardService {
         );
       return { messages, replayed: false };
     });
+  }
+
+  /**
+   * A6 / I3: a send failed with 404 or 403. Only a channel Discord reports as
+   * gone (10003 Unknown Channel, 10004 Unknown Guild) detaches; lost access keeps
+   * the link active and answers 403 so Minah retries later.
+   */
+  private async channelFailure(
+    link: BoardLinkRecord,
+    error: ApiError,
+  ): Promise<never> {
+    let probe: ChannelProbe;
+    try {
+      probe = await this.discord.probeChannel(link.channelId);
+    } catch {
+      probe = { state: 'unknown' };
+    }
+    if (probe.state === 'deleted') {
+      await this.closeAndEmit(
+        link,
+        probe.thread ? 'thread_deleted' : 'channel_deleted',
+      );
+      throw notFound('Channel not found (deleted)');
+    }
+    if (probe.state === 'unknown')
+      throw new ApiError(
+        502,
+        'discord_error',
+        'Discord failed while checking the channel; the link stays active',
+      );
+    if (probe.state === 'forbidden' || error.status === 404)
+      throw new ApiError(
+        403,
+        'missing_permissions',
+        `Felicity can't see or post in #${link.channelName}; the link stays active`,
+      );
+    throw error;
   }
 
   /** IMG-A: load the staged images a post references (400 when one is missing). */

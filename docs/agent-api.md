@@ -627,7 +627,10 @@ Routes:
     `POST /v1/channels/:id/messages` (`429 backlogged`, `403`, `502`, `503`). Success →
     `201 { messages: [{ id, url }], replayed: false }`.
   - Requests for one link are serialised.
-  - If the channel has vanished, Felicity detaches the link (`channel_deleted`) and answers `404`.
+  - If a send fails with 404 or 403, Felicity re-fetches the channel from Discord, bypassing its cache.
+    - Discord 10003 Unknown Channel or 10004 Unknown Guild: the link is detached (`channel_deleted`, or `thread_deleted` for a thread) and the answer is `404`.
+    - Discord 50001 Missing Access or 50013 Missing Permissions (or the channel exists but is not visible): `403 missing_permissions`, and the link stays active. Retry later.
+    - Any other failure of that check: `502 discord_error`, and the link stays active.
 
 Rendering:
 

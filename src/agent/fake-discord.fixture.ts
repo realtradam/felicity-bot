@@ -5,6 +5,7 @@ import type {
   ChannelInfo,
   GuildInfo,
   MessageInfo,
+  ChannelProbe,
   MessageQuery,
   SendOptions,
 } from './discord.js';
@@ -42,6 +43,8 @@ export class FakeDiscord implements AgentDiscord {
   messageStore = new Map<string, MessageInfo>();
   denied = new Set<string>();
   missingThreads = new Set<string>();
+  /** Channels Felicity can no longer see: lookups 404, a forced fetch says 50001. */
+  inaccessible = new Set<string>();
   deletedThreads: string[] = [];
   failSendAfter?: number;
   /** Thrown by the next sends (e.g. an attachment-too-large 502). */
@@ -136,7 +139,8 @@ export class FakeDiscord implements AgentDiscord {
   }
   async channel(channelId: string) {
     const channel = this.channels.get(channelId);
-    if (!channel) throw notFound('Channel not found');
+    if (!channel || this.inaccessible.has(channelId))
+      throw notFound('Channel not found');
     return channel;
   }
   async messages(channelId: string, query: MessageQuery) {
@@ -254,6 +258,13 @@ export class FakeDiscord implements AgentDiscord {
       args: [sourceMessageId, name],
     });
     return { threadId: id, url: channelUrl(GUILD, id) };
+  }
+  async probeChannel(channelId: string): Promise<ChannelProbe> {
+    this.calls.push({ op: 'probe', channelId, args: [] });
+    if (this.inaccessible.has(channelId)) return { state: 'forbidden' };
+    const channel = this.channels.get(channelId);
+    if (channel) return { state: 'present', thread: channel.type === 'thread' };
+    return { state: 'deleted', thread: this.missingThreads.has(channelId) };
   }
   async threadExists(threadId: string) {
     return !this.missingThreads.has(threadId) && this.channels.has(threadId);

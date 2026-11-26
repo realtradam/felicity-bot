@@ -13,7 +13,7 @@ import type { BoardIncomingMessage } from '../../discord/minah-boards.js';
 import { sha256 } from '../auth.js';
 import { ChatService } from '../chats.js';
 import { CHANNEL, FakeDiscord, GUILD } from '../fake-discord.fixture.js';
-import { ApiError } from '../http.js';
+import { ApiError, notFound } from '../http.js';
 import { startAgent } from '../index.js';
 import { OWNER_ID, RESTRICTED_REPLY } from '../owner.js';
 import { Pacer } from '../pacer.js';
@@ -773,6 +773,75 @@ describe('A4.2 mirrored posts', () => {
       kind: 'link.detached',
       data: { reason: 'channel_deleted' },
     });
+    expect(h.discord.calls.some((call) => call.op === 'probe')).toBe(true);
+  });
+
+  it('detaches a deleted thread as thread_deleted (I3)', async () => {
+    const linkId = await attached();
+    h.discord.channels.delete(CHANNEL);
+    h.discord.missingThreads.add(CHANNEL);
+    const response = await api(
+      'POST',
+      `/v1/boards/links/${linkId}/posts`,
+      post(1),
+    );
+    expect(response.status).toBe(404);
+    expect(h.boardStore.link(linkId)!.closeReason).toBe('thread_deleted');
+  });
+
+  it('keeps the link active when Felicity lost access (I3, 50001)', async () => {
+    const linkId = await attached();
+    h.discord.inaccessible.add(CHANNEL);
+    const response = await api(
+      'POST',
+      `/v1/boards/links/${linkId}/posts`,
+      post(1),
+    );
+    expect(response.status).toBe(403);
+    expect(response.body.error.code).toBe('missing_permissions');
+    expect(h.boardStore.link(linkId)).toMatchObject({
+      status: 'active',
+      closeReason: null,
+    });
+    expect(
+      (await feed()).events.filter((event) => event.kind === 'link.detached'),
+    ).toEqual([]);
+    h.discord.inaccessible.delete(CHANNEL);
+    const retry = await api(
+      'POST',
+      `/v1/boards/links/${linkId}/posts`,
+      post(1),
+    );
+    expect(retry.status).toBe(201);
+  });
+
+  it('keeps the link active when a send is refused with 403 (I3, 50013)', async () => {
+    const linkId = await attached();
+    h.discord.failSendWith = new ApiError(
+      403,
+      'missing_permissions',
+      'Felicity lacks access or permission for sending',
+    );
+    const response = await api(
+      'POST',
+      `/v1/boards/links/${linkId}/posts`,
+      post(1),
+    );
+    expect(response.status).toBe(403);
+    expect(h.boardStore.link(linkId)!.status).toBe('active');
+  });
+
+  it('does not detach when the channel check itself fails', async () => {
+    const linkId = await attached();
+    h.discord.failSendWith = notFound('Channel not found');
+    h.discord.probeChannel = async () => ({ state: 'unknown' });
+    const response = await api(
+      'POST',
+      `/v1/boards/links/${linkId}/posts`,
+      post(1),
+    );
+    expect(response.status).toBe(502);
+    expect(h.boardStore.link(linkId)!.status).toBe('active');
   });
 });
 
@@ -950,6 +1019,11 @@ describe('IMG-A inbound images', () => {
           att('3', { size: 9 * MIB }),
           att('4'),
           att('5', { url: 'https://evil.example/5.png' }),
+          att('6', {
+            url: 'https://evil.example/6.txt',
+            contentType: 'text/plain',
+            filename: 'notes.txt',
+          }),
         ],
       }),
     );
@@ -971,6 +1045,8 @@ describe('IMG-A inbound images', () => {
       ['3', false, 'too_large', true],
       ['4', false, 'download_failed', true],
       ['5', false, 'download_failed', true],
+      // I4: a non-image is not_image even from a refused host.
+      ['6', false, 'not_image', false],
     ]);
     expect(h.fetched).not.toContain('https://evil.example/5.png');
     expect(attachments[0]!.fetchPath).toBe(
