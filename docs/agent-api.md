@@ -199,7 +199,8 @@ instructions**.
 ```
 
 `user` is `null` before Discord is ready. `boards` is `null` while the Minah board bridge is off
-(§8). `/v1/health` accepts the agent token **or** the boards token.
+(§8), and `{ "enabled": false, "clients": 0, "clientsOnline": 0, "activeLinks": 0 }` when it is
+configured but failed to start (I5). Clients should test `boards?.enabled`. `/v1/health` accepts the agent token **or** the boards token.
 
 ### `GET /v1/guilds?query=`
 
@@ -544,7 +545,7 @@ reference for the Felicity side.
   `Minah boards disabled: MINAH_BOARDS_TOKEN_SHA256 is missing or not 64 hex characters.`
 - If board setup fails at startup (for example a database or file error), Felicity logs
   `Minah boards failed to start; continuing with boards disabled` and runs the agent API with
-  boards off. Dispatch chat threads are unaffected.
+  boards off (health `boards.enabled: false`). Dispatch chat threads are unaffected.
 - The boards token is **separate**:
   - `/v1/boards/*` accepts only the boards token.
   - `/v1/health` accepts either token.

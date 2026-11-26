@@ -57,6 +57,7 @@ export async function startAgent(options: {
     logger: { warn: (details, message) => logger.warn(details, message) },
   });
   let boards: BoardService | undefined;
+  let boardsFailed = false;
   if (config.boardsTokenSha256) {
     // FB-3: a board setup failure must not take the Dispatch API down with it.
     let starting: BoardService | undefined;
@@ -73,7 +74,8 @@ export async function startAgent(options: {
       boards = starting;
     } catch (error) {
       starting?.stop();
-      logger.error(
+      boardsFailed = true;
+      logger.warn(
         errorDetails(error),
         'Minah boards failed to start; continuing with boards disabled',
       );
@@ -86,6 +88,7 @@ export async function startAgent(options: {
     pacer,
     typing,
     ...(boards ? { boards } : {}),
+    boardsFailed,
   });
   const boardsRouter = boards ? createBoardRoutes({ boards }) : undefined;
   let server: Server | undefined = createAgentServer({

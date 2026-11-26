@@ -170,6 +170,8 @@ export interface RouteDependencies {
   typing: TypingLeases;
   /** Minah boards (docs/agent-api.md §8); absent while the feature is off. */
   boards?: BoardService;
+  /** I5: boards were configured but failed to start; health reports enabled:false. */
+  boardsFailed?: boolean;
   now?: () => number;
 }
 
@@ -205,7 +207,11 @@ export function createRoutes(deps: RouteDependencies): Router {
       guildCount: discord.ready() ? discord.guilds().length : 0,
       bridgeOnline: chats.online(),
       openChats: store.chats('open').length,
-      boards: boards ? boards.health() : null,
+      boards: boards
+        ? boards.health()
+        : deps.boardsFailed
+          ? { enabled: false, clients: 0, clientsOnline: 0, activeLinks: 0 }
+          : null,
     },
   }));
 

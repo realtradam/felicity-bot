@@ -397,7 +397,7 @@ describe('FB-3 board setup failure', () => {
       throw Object.assign(new Error('disk I/O error'), { name: 'SqliteError' });
     });
     const logger = createLogger('silent');
-    const errors = vi.spyOn(logger, 'error');
+    const warnings = vi.spyOn(logger, 'warn');
     const controller = new AbortController();
     try {
       const agent = await startAgent({
@@ -414,7 +414,7 @@ describe('FB-3 board setup failure', () => {
       });
       expect(agent.boards).toBeUndefined();
       expect(agent.chats).toBeDefined();
-      expect(errors).toHaveBeenCalledWith(
+      expect(warnings).toHaveBeenCalledWith(
         expect.anything(),
         'Minah boards failed to start; continuing with boards disabled',
       );
@@ -424,7 +424,14 @@ describe('FB-3 board setup failure', () => {
         });
       const health = await call(AGENT, '/v1/health');
       expect(health.status).toBe(200);
-      expect(((await health.json()) as { boards: unknown }).boards).toBeNull();
+      expect(((await health.json()) as { boards: unknown }).boards).toEqual({
+        enabled: false,
+        clients: 0,
+        clientsOnline: 0,
+        activeLinks: 0,
+      });
+      // Dispatch routes keep working.
+      expect((await call(AGENT, '/v1/chats')).status).toBe(200);
       expect((await call(AGENT, '/v1/boards/clients')).status).toBe(404);
       expect((await call(BOARDS, '/v1/boards/clients')).status).toBe(401);
       controller.abort();
