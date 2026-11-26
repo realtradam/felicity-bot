@@ -432,7 +432,27 @@ describe('FB-3 board setup failure', () => {
       });
       // Dispatch routes keep working.
       expect((await call(AGENT, '/v1/chats')).status).toBe(200);
-      expect((await call(AGENT, '/v1/boards/clients')).status).toBe(404);
+      // I5: every board route behaves exactly as with boards off (Q5).
+      for (const [method, path] of [
+        ['GET', '/v1/boards/clients'],
+        ['PUT', '/v1/boards/clients/i_ab12'],
+        ['GET', '/v1/boards/clients/i_ab12/events?after=0'],
+        ['POST', '/v1/boards/links/l_0123456789abcdef/confirm'],
+        ['POST', '/v1/boards/links/l_0123456789abcdef/posts'],
+      ] as const) {
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${AGENT}`,
+            'content-type': 'application/json',
+          },
+          ...(method === 'GET' ? {} : { body: '{}' }),
+        });
+        expect([path, response.status]).toEqual([path, 404]);
+        expect(
+          ((await response.json()) as { error: { code: string } }).error.code,
+        ).toBe('not_found');
+      }
       expect((await call(BOARDS, '/v1/boards/clients')).status).toBe(401);
       controller.abort();
       await agent.close();
