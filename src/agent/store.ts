@@ -187,16 +187,16 @@ export class AgentStore {
   /** Schema 2 is additive: the Minah message-board bridge (docs/agent-api.md §8). */
   private createV2(): void {
     this.db.exec(`
-      CREATE TABLE board_clients (
+      CREATE TABLE IF NOT EXISTS board_clients (
         client_id TEXT PRIMARY KEY, name TEXT NOT NULL,
         directory_at INTEGER, last_poll_at INTEGER, polling INTEGER NOT NULL DEFAULT 0,
         acked_cursor INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-      CREATE TABLE board_directory (
+      CREATE TABLE IF NOT EXISTS board_directory (
         client_id TEXT NOT NULL REFERENCES board_clients(client_id) ON DELETE CASCADE,
         team_id TEXT NOT NULL, board_id TEXT NOT NULL, team_name TEXT NOT NULL, board_name TEXT NOT NULL,
         PRIMARY KEY (client_id, team_id, board_id));
-      CREATE INDEX board_directory_board ON board_directory(board_id);
-      CREATE TABLE board_links (
+      CREATE INDEX IF NOT EXISTS board_directory_board ON board_directory(board_id);
+      CREATE TABLE IF NOT EXISTS board_links (
         link_id TEXT PRIMARY KEY, client_id TEXT NOT NULL, team_id TEXT NOT NULL, board_id TEXT NOT NULL,
         team_name TEXT NOT NULL, board_name TEXT NOT NULL, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL,
         guild_name TEXT NOT NULL, channel_name TEXT NOT NULL,
@@ -206,25 +206,25 @@ export class AgentStore {
         source_message_id TEXT NOT NULL, pending_reply_id TEXT, count INTEGER NOT NULL DEFAULT 0,
         last_seq INTEGER NOT NULL DEFAULT 0, close_reason TEXT,
         created_at INTEGER NOT NULL, activated_at INTEGER, closed_at INTEGER);
-      CREATE UNIQUE INDEX board_links_live_channel ON board_links(channel_id) WHERE status IN ('pending','active');
-      CREATE UNIQUE INDEX board_links_live_board ON board_links(client_id, team_id, board_id) WHERE status IN ('pending','active');
-      CREATE TABLE board_events (
+      CREATE UNIQUE INDEX IF NOT EXISTS board_links_live_channel ON board_links(channel_id) WHERE status IN ('pending','active');
+      CREATE UNIQUE INDEX IF NOT EXISTS board_links_live_board ON board_links(client_id, team_id, board_id) WHERE status IN ('pending','active');
+      CREATE TABLE IF NOT EXISTS board_events (
         cursor INTEGER PRIMARY KEY AUTOINCREMENT, client_id TEXT NOT NULL, link_id TEXT NOT NULL,
         kind TEXT NOT NULL, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, source_message_id TEXT,
         data TEXT NOT NULL, clock INTEGER NOT NULL DEFAULT 0, result TEXT, created_at INTEGER NOT NULL);
-      CREATE INDEX board_events_client ON board_events(client_id, cursor);
-      CREATE TABLE board_posts (
+      CREATE INDEX IF NOT EXISTS board_events_client ON board_events(client_id, cursor);
+      CREATE TABLE IF NOT EXISTS board_posts (
         link_id TEXT NOT NULL, seq INTEGER NOT NULL, message_ids TEXT NOT NULL, created_at INTEGER NOT NULL,
         PRIMARY KEY (link_id, seq));
-      CREATE TABLE board_message_map (
+      CREATE TABLE IF NOT EXISTS board_message_map (
         message_id TEXT PRIMARY KEY, link_id TEXT NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL);
-      CREATE TABLE board_notices (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
-      CREATE TABLE board_files (
+      CREATE TABLE IF NOT EXISTS board_notices (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS board_files (
         path TEXT PRIMARY KEY, direction TEXT NOT NULL CHECK (direction IN ('in','out')),
         event_cursor INTEGER, link_id TEXT, seq INTEGER, file_key TEXT NOT NULL,
         name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL);
-      CREATE INDEX board_files_event ON board_files(event_cursor);
-      CREATE INDEX board_files_post ON board_files(link_id, seq);
+      CREATE INDEX IF NOT EXISTS board_files_event ON board_files(event_cursor);
+      CREATE INDEX IF NOT EXISTS board_files_post ON board_files(link_id, seq);
     `);
   }
 

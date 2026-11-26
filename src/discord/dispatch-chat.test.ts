@@ -255,6 +255,27 @@ describe('chat threads', () => {
     ).toEqual([true, false]);
   });
 
+  it('consumes !minah in a chat thread, so board commands never run there', async () => {
+    const threadId = await openThread();
+    for (const content of [
+      '!minah board attach i_ab12/t/b',
+      '!minah board status',
+    ]) {
+      expect(await chat.handle(message(content, { channelId: threadId }))).toBe(
+        true,
+      );
+      expect(
+        await chat.handle(
+          message(content, { channelId: threadId, author: ALICE }),
+        ),
+      ).toBe(true);
+    }
+    expect(events('chat.message').map((event) => event.data.content)).toEqual([
+      '!minah board attach i_ab12/t/b',
+      '!minah board status',
+    ]);
+  });
+
   it('replies offline in the thread when the bridge stopped polling', async () => {
     const threadId = await openThread();
     clock += 36_000;

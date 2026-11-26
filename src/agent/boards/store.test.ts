@@ -106,6 +106,23 @@ describe('A7 schema 2 migration', () => {
     expect(boards.link('l_0123456789abcdef')).toBeUndefined();
   });
 
+  it('re-upgrades after a rollback set user_version back to 1, keeping board rows', () => {
+    const file = tempFile();
+    const first = open(file);
+    first.boards.ensureClient('i_ab12', 'i_ab12', 5);
+    first.store.close();
+    const raw = new Database(file);
+    raw.pragma('user_version = 1');
+    raw.close();
+    const { store, boards } = open(file);
+    expect(
+      store.handle.pragma('user_version', { simple: true }) as number,
+    ).toBe(2);
+    expect(boards.clients().map((client) => client.clientId)).toEqual([
+      'i_ab12',
+    ]);
+  });
+
   it('refuses a database written by a newer Felicity', () => {
     const file = tempFile();
     const raw = new Database(file);

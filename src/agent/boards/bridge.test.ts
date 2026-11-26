@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Client } from 'discord.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../config.js';
 import { createLogger } from '../../logger.js';
 import { MinahBoards } from '../../discord/minah-boards.js';
@@ -1266,6 +1266,48 @@ describe('IMG-A staged images and posts with files', () => {
       'Discord rejected an attachment as too large',
     );
     expect(h.boardStore.link(linkId)!.lastSeq).toBe(0);
+  });
+
+  it('logs a failing background prune instead of rejecting (FB-1)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const failure = Object.assign(new Error('database or disk is full'), {
+        name: 'SqliteError',
+      });
+      vi.spyOn(h.boardStore, 'deleteAckedBefore').mockImplementation(() => {
+        throw failure;
+      });
+      const warnings: [object, string][] = [];
+      const service = new BoardService({
+        store: h.boardStore,
+        discord: h.discord,
+        pacer: new Pacer({
+          spacingMs: 0,
+          globalPerSecond: 1000,
+          maxPending: 4,
+        }),
+        logger: { warn: (details, text) => warnings.push([details, text]) },
+        now: () => h.clock.now,
+      });
+      await service.start();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(warnings).toEqual([
+        [{ errorType: 'SqliteError' }, 'Minah board prune failed'],
+      ]);
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(warnings).toHaveLength(2);
+      service.stop();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 
   it('prunes stale and already-sent staged files', async () => {

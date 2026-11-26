@@ -1323,9 +1323,19 @@ export class BoardService {
   async start(): Promise<void> {
     this.store.resetPolling();
     await this.pruneFiles(this.now(), true);
-    void this.prune();
-    this.timer = setInterval(() => void this.prune(), 60 * 60 * 1000);
+    this.prunePass();
+    this.timer = setInterval(() => this.prunePass(), 60 * 60 * 1000);
     this.timer.unref();
+  }
+
+  /** A background prune; a failure (e.g. SQLITE_FULL) is logged, never unhandled. */
+  private prunePass(): void {
+    this.prune().catch((error: unknown) =>
+      this.logger.warn(
+        { errorType: error instanceof Error ? error.name : 'UnknownError' },
+        'Minah board prune failed',
+      ),
+    );
   }
 
   stop(): void {

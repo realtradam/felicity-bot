@@ -518,6 +518,12 @@ API) adds the Minah board tables: `board_clients`, `board_directory`, `board_lin
 Board image files live under `DATA_DIR/board-files/` (`in/` downloaded Discord images, `out/`
 staged board images), capped at 2 GiB in total.
 
+Rollback: a Felicity build that only knows schema 1 refuses a schema 2 file and runs with the
+agent API (and so the Dispatch bridge) off. Before deploying such an older build, stop Felicity
+and run `sqlite3 DATA_DIR/agent.sqlite 'PRAGMA user_version=1'` (the board tables are left in
+place and ignored; a later upgrade re-runs the additive migration, which uses
+`CREATE TABLE IF NOT EXISTS`).
+
 ## 8. Minah message boards
 
 Felicity mirrors a **Minah message board** into one Discord channel or thread, both ways. Every
