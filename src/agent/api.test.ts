@@ -141,12 +141,13 @@ describe('authentication and HTTP plumbing', () => {
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({
       ok: true,
-      contractVersion: '1.1',
+      contractVersion: '1.2',
       discordReady: true,
       user: { id: BOT },
       guildCount: 2,
       bridgeOnline: false,
       openChats: 0,
+      boards: null,
     });
     expect(response.body.version).toMatch(/^\d+\.\d+\.\d+$/);
   });

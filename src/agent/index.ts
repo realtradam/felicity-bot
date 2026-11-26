@@ -3,6 +3,10 @@ import type { Server } from 'node:http';
 import type { Client } from 'discord.js';
 import type { Logger } from 'pino';
 import { errorDetails } from '../logger.js';
+import { BoardFiles } from './boards/files.js';
+import { createBoardRoutes } from './boards/routes.js';
+import { BoardService } from './boards/service.js';
+import { BoardStore } from './boards/store.js';
 import { ChatService } from './chats.js';
 import { DiscordAdapter } from './discord.js';
 import { Pacer } from './pacer.js';
@@ -15,16 +19,20 @@ export interface AgentConfig {
   host: string;
   port: number;
   tokenSha256: Buffer;
+  /** Minah boards (docs/agent-api.md §8): absent while the feature is off. */
+  boardsTokenSha256?: Buffer;
 }
 
 export interface Agent {
   chats: ChatService;
+  boards?: BoardService;
   close(): Promise<void>;
 }
 
 /**
- * Open `agent.sqlite`, build the chat service and start the tailnet-only REST listener. A listen
- * failure (e.g. port in use) is logged and leaves the chat commands working without the API.
+ * Open `agent.sqlite`, build the chat and (when enabled) board services and start the
+ * tailnet-only REST listener. A listen failure (e.g. port in use) is logged and leaves the
+ * Discord commands working without the API.
  */
 export async function startAgent(options: {
   config: AgentConfig;
@@ -48,10 +56,34 @@ export async function startAgent(options: {
     typing,
     logger: { warn: (details, message) => logger.warn(details, message) },
   });
-  const router = createRoutes({ discord, chats, store, pacer, typing });
+  let boards: BoardService | undefined;
+  if (config.boardsTokenSha256) {
+    const boardStore = new BoardStore(store.handle);
+    boards = new BoardService({
+      store: boardStore,
+      discord,
+      pacer,
+      files: new BoardFiles(join(options.dataDir, 'board-files'), boardStore),
+      logger: { warn: (details, message) => logger.warn(details, message) },
+    });
+    await boards.start();
+  }
+  const router = createRoutes({
+    discord,
+    chats,
+    store,
+    pacer,
+    typing,
+    ...(boards ? { boards } : {}),
+  });
+  const boardsRouter = boards ? createBoardRoutes({ boards }) : undefined;
   let server: Server | undefined = createAgentServer({
     router,
+    ...(boardsRouter ? { boardsRouter } : {}),
     tokenSha256: config.tokenSha256,
+    ...(config.boardsTokenSha256
+      ? { boardsTokenSha256: config.boardsTokenSha256 }
+      : {}),
     logger,
     signal,
   });
@@ -64,7 +96,9 @@ export async function startAgent(options: {
   }
   return {
     chats,
+    ...(boards ? { boards } : {}),
     async close() {
+      boards?.stop();
       typing.close();
       pacer.close();
       if (server) await closeServer(server);

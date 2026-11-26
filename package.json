@@ -16,7 +16,8 @@
     "test:watch": "vitest",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "boards:harness": "tsx scripts/boards-harness.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",

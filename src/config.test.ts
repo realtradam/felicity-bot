@@ -136,3 +136,31 @@ it('keeps the agent API off unless enabled with a valid token hash', () => {
     'AGENT_API_PORT',
   );
 });
+
+it('turns Minah boards on only with the agent API and a valid boards hash (FA-1)', () => {
+  const hash = 'ab'.repeat(32);
+  const boards = 'cd'.repeat(32);
+  const base = {
+    ...valid,
+    AGENT_API_ENABLED: 'true',
+    AGENT_API_TOKEN_SHA256: hash,
+  };
+  const off = loadConfig(base);
+  expect(off.agentApi?.boardsTokenSha256).toBeUndefined();
+  expect(off.boardsProblem).toBe(
+    'Minah boards disabled: MINAH_BOARDS_TOKEN_SHA256 is missing or not 64 hex characters.',
+  );
+  const bad = loadConfig({ ...base, MINAH_BOARDS_TOKEN_SHA256: 'nope' });
+  expect(bad.agentApi?.boardsTokenSha256).toBeUndefined();
+  expect(bad.boardsProblem).toMatch(/MINAH_BOARDS_TOKEN_SHA256/);
+  const on = loadConfig({ ...base, MINAH_BOARDS_TOKEN_SHA256: boards });
+  // startAgent receives `config.agentApi`, so the hash must travel inside it.
+  expect(on.agentApi?.boardsTokenSha256?.toString('hex')).toBe(boards);
+  expect(on.boardsProblem).toBeUndefined();
+  const agentOff = loadConfig({
+    ...valid,
+    MINAH_BOARDS_TOKEN_SHA256: boards,
+  });
+  expect(agentOff.agentApi).toBeUndefined();
+  expect(agentOff.boardsProblem).toBeUndefined();
+});

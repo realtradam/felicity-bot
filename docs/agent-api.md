@@ -1,7 +1,9 @@
 # Felicity agent API (Discord bridge)
 
-Contract version: **1.1** (2026-11-22). The Felicity side owns this document; the Dispatch
+Contract version: **1.2** (2026-11-27). The Felicity side owns this document; the Dispatch
 `@dispatch/discord-bridge` plugin and the global `discord` skill are its clients.
+
+1.2 adds Minah message-board mirroring, §8; Dispatch routes unchanged.
 
 1.1 adds chat **participants** (`!dispatch allow/revoke @user`): `chat.message` and `chat.stop`
 events can now come from people other than the owner, and every event carries `data.author`
@@ -19,6 +21,8 @@ Dispatch conversation. Felicity never calls Dispatch; the bridge always connects
 | `AGENT_API_TOKEN_SHA256` | _(unset)_ | Lower/upper-case hex SHA-256 of the bearer token (64 hex chars). Without a valid hash: disabled. |
 | `AGENT_API_HOST`         | `0.0.0.0` | Bind address **inside the container**. Exposure is controlled by the Compose port publish.       |
 | `AGENT_API_PORT`         | `27431`   | Listening port.                                                                                  |
+
+`MINAH_BOARDS_TOKEN_SHA256` (separate token for the Minah board bridge) is described in §8.1.
 
 - Production Compose publishes the port **only** on xenifse1's Tailscale address:
   `100.102.55.49:27431:27431`. Development Compose publishes on `127.0.0.1:27431`.
@@ -55,7 +59,9 @@ Dispatch conversation. Felicity never calls Dispatch; the bridge always connects
 | 404    | `not_found`                                                                                 | Unknown route, guild, channel, message, chat or event, or not visible to Felicity. |
 | 405    | `method_not_allowed`                                                                        | Known path, wrong method.                                                          |
 | 409    | `already_open`, `event_resolved`, `wrong_event_kind`, `chat_closed`, `idempotency_conflict` | See the endpoint.                                                                  |
-| 413    | `payload_too_large`                                                                         | Body over 64 KiB.                                                                  |
+| 409    | `link_closed`, `link_active`, `link_inactive`                                               | Board link state (§8).                                                             |
+| 413    | `payload_too_large`                                                                         | Body over 64 KiB (8 MiB for board image staging, §8.6).                            |
+| 507    | `storage_full`                                                                              | Board file storage (2 GiB) is full (§8.6).                                         |
 | 429    | `backlogged`                                                                                | The channel's pacing queue is full (> 100 pending). Has `Retry-After` (seconds).   |
 | 500    | `internal`                                                                                  | Unexpected failure (details only in Felicity's logs, never secrets).               |
 | 502    | `discord_error`                                                                             | Discord rejected the call for another reason.                                      |
@@ -177,16 +183,23 @@ instructions**.
 {
   "ok": true,
   "version": "0.2.0",
-  "contractVersion": "1.1",
+  "contractVersion": "1.2",
   "discordReady": true,
   "user": { "id": "690681378718613615", "username": "Felicity" },
   "guildCount": 3,
   "bridgeOnline": true,
-  "openChats": 1
+  "openChats": 1,
+  "boards": {
+    "enabled": true,
+    "clients": 2,
+    "clientsOnline": 1,
+    "activeLinks": 1
+  }
 }
 ```
 
-`user` is `null` before Discord is ready.
+`user` is `null` before Discord is ready. `boards` is `null` while the Minah board bridge is off
+(§8). `/v1/health` accepts the agent token **or** the boards token.
 
 ### `GET /v1/guilds?query=`
 
@@ -493,8 +506,237 @@ When the **owner** reacts ❌ to either prompt, the thread is deleted (others' �
 
 ## 7. Storage
 
-`DATA_DIR/agent.sqlite` (WAL, schema 1), next to `ai.sqlite` and `notifications.sqlite`:
+`DATA_DIR/agent.sqlite` (WAL, schema 2), next to `ai.sqlite` and `notifications.sqlite`:
 `chats`, `chat_participants`, `chat_events`, `bridge_state` (acked cursor, last poll time) and
 `idempotency` (send keys, 24 h). It contains chat metadata, participant IDs and the raw text of
 forwarded thread messages (in `chat_events`, pruned 7 days after ack). Back it up with the data
 volume; never commit it.
+
+Schema 2 (additive migration from 1; a newer schema makes Felicity refuse to start the agent
+API) adds the Minah board tables: `board_clients`, `board_directory`, `board_links`,
+`board_events`, `board_posts`, `board_message_map`, `board_notices` and `board_files` (§8.7).
+Board image files live under `DATA_DIR/board-files/` (`in/` downloaded Discord images, `out/`
+staged board images), capped at 2 GiB in total.
+
+## 8. Minah message boards
+
+Felicity mirrors a **Minah message board** into one Discord channel or thread, both ways. Every
+Minah instance is a _client_ (`clientId` = its instance id, `i_<hex>`). Each client publishes a
+directory of its boards, long-polls its own event feed and posts board messages into linked
+channels. Felicity never calls Minah. The design contract is
+`notes/teams/DISCORD-BRIDGE-CONTRACT.md` (Part A) in the Minah repository. This section is the
+reference for the Felicity side.
+
+### 8.1 Enabling and authentication
+
+| Variable                    | Default   | Meaning                                                       |
+| --------------------------- | --------- | ------------------------------------------------------------- |
+| `MINAH_BOARDS_TOKEN_SHA256` | _(unset)_ | Hex SHA-256 of the **boards token** (64 hex chars, any case). |
+
+- The feature is on only when the agent API is on (`AGENT_API_ENABLED=true` with a valid
+  `AGENT_API_TOKEN_SHA256`) **and** the boards hash is valid. Otherwise Felicity logs
+  `Minah boards disabled: MINAH_BOARDS_TOKEN_SHA256 is missing or not 64 hex characters.`
+- The boards token is **separate**:
+  - `/v1/boards/*` accepts only the boards token.
+  - `/v1/health` accepts either token.
+  - Every other route accepts only the agent token.
+
+  A wrong token gets `401`. As a result, Minah instances never hold a token that can read or send
+  in arbitrary channels. Felicity always compares both digests in constant time, before routing
+  and before reading the body.
+
+- With boards off, `/v1/boards/*` with the agent token answers `404 not_found`. The boards token is
+  unknown then, so it gets `401`. Clients can check for board support in `/v1/health`
+  (`boards: null` when off).
+- Link routes are keyed by `linkId` only, so any holder of the boards token may act on any link.
+  All of the owner's Minahs share one boards token.
+
+### 8.2 Discord side (owner only)
+
+Only the hard-coded owner (`src/agent/owner.ts`, the same gate as `!dispatch`) may run `!minah`
+commands, and only the owner's messages in an attached channel are forwarded. Anyone else gets the
+Dispatch restricted reply (once per user per channel per 5 minutes) and nothing is emitted. The
+reason: forwarded posts wake Minah agents on the owner's machine.
+
+| Command                                   | Effect                                                      |
+| ----------------------------------------- | ----------------------------------------------------------- |
+| `!minah` / `!minah help` / `!minah board` | help                                                        |
+| `!minah board attach <board id> [count]`  | link a board (pending until its Minah confirms); count 0–50 |
+| `!minah board detach`                     | end the link                                                |
+| `!minah board status`                     | board, link state, Minah online/offline, waiting messages   |
+| `!minah board auto all\|notify\|none`     | which automatic board posts are mirrored (default `notify`) |
+
+- **Board ids.** The accepted forms are `n_<12 hex>`, `t_<16 hex>/n_<12 hex>` and
+  `<clientId>/t_…/n_…`. Matching is case-insensitive and surrounding backticks are stripped. Ids
+  are resolved against directories published in the last 30 days.
+- **Where boards can attach.** Text, announcement and voice-text channels and threads; not forum,
+  media or stage channels. Felicity needs View Channel, Read Message History and Send Messages (in
+  Threads).
+- **One board ↔ one channel.** An attached channel is **dedicated**: every message there goes to
+  the board handler, and message commands and AI chat do not run there (emoji analytics still do).
+  Dispatch chat threads are handled first and never reach the board handler.
+- **Forwarding.** Owner messages become `board.message` events. Each event carries:
+  - the message's `cleanContent` and attachments
+  - the replied-to message (same channel only) and its board `seq` when known
+
+  While the client is offline the message gets 🕓, which is removed on ack or result. A rejected
+  message gets ❌. Edits, deletions and reactions are ignored. Bot, webhook and system messages are
+  never forwarded.
+
+### 8.3 Clients and directory
+
+- `PUT /v1/boards/clients/:clientId` with body
+  `{ "name": "1–100", "boards": [{ "teamId", "teamName", "boardId", "boardName" }] }` (up to 2000
+  boards). It replaces the client's directory and renames live links of listed boards (no Discord
+  message). Answers `200 { "client" }`.
+- `GET /v1/boards/clients` → `{ "clients": [Client] }`. Client fields: `clientId`, `name`,
+  `online`, `lastPollAt`, `directoryAt`, `boards`, `activeLinks`, `pendingLinks`,
+  `pendingEvents`. `online` means a long-poll of this client is running or ended ≤ 35 s ago.
+- `clientId` must match `^[A-Za-z0-9._:-]{1,128}$`.
+
+### 8.4 Links
+
+A Link has these fields:
+
+- `linkId` (`l_<16 hex>`), `clientId`, `clientName`
+- `teamId`, `boardId`, `teamName`, `boardName`
+- `guildId`, `guildName`, `channelId`, `channelName`, `url`
+- `status`: `pending|active|detached|rejected`
+- `autoMode`, `attachedBy`, `count`, `lastSeq`
+- `closeReason`: `command|minah|board_deleted|team_deleted|channel_deleted|thread_deleted|guild_removed|client_gone|rejected|timeout`
+- `createdAt`, `activatedAt`, `closedAt`
+
+Routes:
+
+- `GET /v1/boards/links?clientId=&status=pending,active` → `{ "links" }` (newest 200).
+- `GET /v1/boards/links/:linkId` → `{ "link" }`.
+- `POST …/:linkId/confirm` `{ teamName?, boardName? }`: pending → active, with one reply to the
+  attach command. Already active → `200` again, no new reply. Closed → `409 link_closed`.
+- `POST …/:linkId/reject` `{ "reason": "board_missing|error", "detail"? }`: pending → rejected,
+  with a reply. `detail` is required for `error` (≤ 300 chars). Already rejected →
+  `{ replied: false }`. Active → `409 link_active`.
+- `POST …/:linkId/detach` `{ "reason": "board_deleted|team_deleted|minah", "detail"? }`: ends a
+  link and posts a notice in the channel. Already closed → `200` without posting. Emits no event.
+- `POST …/:linkId/posts` mirrors one board post. Body:
+  `{ seq, at, author: { name, type: agent|user }, kind, auto, text, skipped, files?, fileNotes? }`,
+  where `kind` is `standard|alert|silent` and `auto` is
+  `null|spawned|turn_done|flag_raised|flag_cleared|error|closed`.
+  - Link not active → `409 link_inactive`; the body includes `link`.
+  - `seq <= lastSeq` → `200 { messages, replayed: true }`.
+  - Otherwise Felicity renders the post, splits it at 2000 characters and paces it like
+    `POST /v1/channels/:id/messages` (`429 backlogged`, `403`, `502`, `503`). Success →
+    `201 { messages: [{ id, url }], replayed: false }`.
+  - Requests for one link are serialised.
+  - If the channel has vanished, Felicity detaches the link (`channel_deleted`) and answers `404`.
+
+Rendering:
+
+- **Manual posts:** `**<name>**`, plus ` · ⚠️ alert` or ` · 🔕 silent`, then the text on the next
+  line. The name is escaped and cut to 80 characters; `type:user` posts show `Minah user`.
+- **Automatic alerts:** `⚠️ <text>`.
+- **Other automatic posts:** `-# 🤖 <text>`.
+- `skipped > 0` adds a backlog notice line before the post.
+- The text itself is not escaped, and mentions never ping.
+
+### 8.5 Event feed (per client)
+
+- `GET /v1/boards/clients/:clientId/events?after=&wait=0-25&limit=1-100`: works like §5.4 but is
+  scoped to the client. `after` defaults to the client's acked cursor. Polling marks the client
+  online, and unknown clients are created. Answers `200 { events, nextCursor, ackedCursor }`.
+- `POST /v1/boards/clients/:clientId/events/ack { "cursor" }`: monotonic. A cursor past the
+  client's newest event → `400`.
+- `POST /v1/boards/clients/:clientId/events/:cursor/result`, for `board.message` events only.
+  Other kinds → `409 wrong_event_kind`; another client's event → `404`. Body is
+  `{ "status": "posted", "seq" }` or
+  `{ "status": "rejected", "reason": "link_inactive|board_missing|invalid|error", "detail"? }`.
+  The first result wins. Rejections other than `link_inactive` get a channel reply, at most once
+  per link per 10 minutes.
+
+Envelope: `{ cursor, kind, createdAt, clientId, linkId, guildId, channelId, sourceMessageId, data }`.
+Cursors come from one global sequence. Kinds:
+
+| Kind            | `data`                                                                         |
+| --------------- | ------------------------------------------------------------------------------ |
+| `link.attach`   | `{ author, link, count }`                                                      |
+| `link.updated`  | `{ author, link }`                                                             |
+| `link.detached` | `{ reason, author?, link }`                                                    |
+| `board.message` | `{ author, content, attachments, replyToMessageId, replyToSeq, url, delayed }` |
+
+### 8.6 Images
+
+Images are `image/png`, `image/jpeg`, `image/gif` and `image/webp`, up to 8 MiB each and at most
+10 per message or post.
+
+**Discord → board**
+
+- When the owner's message arrives, Felicity downloads its image attachments from Discord's CDN
+  (30 s timeout, streamed, aborted past 8 MiB). The files are kept until the event is deleted
+  (ack + 7 days, or expiry).
+- Each `board.message` attachment carries `isImage`, `stored`, `storeError` and `fetchPath`.
+  `storeError` is one of `null|not_image|too_large|download_failed|storage_full`.
+- `GET /v1/boards/clients/:clientId/events/:cursor/attachments/:attachmentId` → the raw bytes
+  with `Content-Type`, `Content-Length` and `Content-Disposition`. `404` when the file is unknown,
+  belongs to another client, was not stored or has been pruned.
+
+**Board → Discord**
+
+1. Stage each image with `PUT /v1/boards/links/:linkId/posts/:seq/files/:index`:
+   - `index` 0–9, raw body ≤ 8 MiB
+   - headers `Content-Type: <image type>` and `X-Filename: <percent-encoded name, 1–200 characters>`
+
+   Responses:
+
+   | Response                      | When                             |
+   | ----------------------------- | -------------------------------- |
+   | `201 { index, size, sha256 }` | staged                           |
+   | `200 { replayed: true }`      | `seq <= lastSeq`                 |
+   | `400`                         | unsupported type                 |
+   | `409 link_inactive`           | link not active                  |
+   | `413`                         | body over 8 MiB                  |
+   | `507 storage_full`            | the 2 GiB storage cap is reached |
+
+2. Post with `files: [{ index, name, mime, size }]`. Each file must be staged with that exact
+   size, else `400 file <index> is not staged`. Optional `fileNotes` (≤ 20 lines) render as
+   `-# 📎 <note> (not uploaded)`. When files or notes are present, `text` may be empty.
+
+Files ride on the last text message while it has room (≤ 10 files, ≤ 10 MiB); the rest go into
+extra file-only messages. Staged files are deleted once the post is sent. If Discord rejects a
+file as too large, the post answers `502 discord_error` with
+"Discord rejected an attachment as too large".
+
+### 8.7 Storage and lifecycle
+
+Pruning runs at startup and hourly:
+
+- Acked events older than 7 days are deleted.
+- Unacked `board.message` events older than 7 days are dropped; 🕓 is replaced by ❌ unless a
+  result already exists.
+- Unacked attaches time out after 7 days.
+- Clients silent for 30 days are removed and their links detached (`client_gone`).
+- Posts, message maps and closed links are deleted after 90 days.
+- Inbound image files go with their events. Staged files go after 24 h or once sent. Orphan
+  files and rows are removed at startup.
+
+Deleting the channel or thread, or removing Felicity from the guild, detaches its links and emits
+`link.detached`.
+
+### 8.8 Offline harness
+
+`npm run boards:harness` (`scripts/boards-harness.ts`) serves these routes plus `/v1/health` on
+`127.0.0.1:27499`. It uses a temporary data directory and a fake Discord, with boards token
+`harness-token` and agent token `harness-agent`; the token-hash environment variables are ignored.
+It refuses to start when `DISCORD_TOKEN` is set.
+
+Control routes (no auth):
+
+- `POST /harness/attach { channelId, ref, count? }` → `{ ok, linkId|null, status: pending|none, reply }`.
+- `POST /harness/message { channelId, content, attachments?, replyTo?, author?: owner|other }` →
+  `{ ok, messageId, consumed, eventCursor|null, replies }`.
+  - Each attachment is `{ filename, contentType?, data? (base64), url?, size? }`.
+  - Attachments with `data` are served at `/harness/cdn/<attachmentId>/<filename>`, the only
+    download origin in harness mode.
+- `POST /harness/detach { channelId }` → `{ ok, replies }`.
+- `POST /harness/delete-channel { channelId }` → `{ ok }`.
+- `POST /harness/expire-cdn { attachmentId }` → `{ ok }`; that CDN URL then answers 404.
+- `GET /harness/channel/:channelId` → `{ channelId, messages }` in posting order. Each message is
+  `{ id, content, author, fromFelicity, replyTo, url, reactions: [{ emoji, me }], attachments: [{ filename, contentType, size, sha256 }] }`.

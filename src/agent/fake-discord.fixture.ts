@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ApiError, notFound } from './http.js';
 import type {
   AgentDiscord,
@@ -5,6 +6,7 @@ import type {
   GuildInfo,
   MessageInfo,
   MessageQuery,
+  SendOptions,
 } from './discord.js';
 import { channelUrl } from './discord.js';
 
@@ -42,6 +44,46 @@ export class FakeDiscord implements AgentDiscord {
   missingThreads = new Set<string>();
   deletedThreads: string[] = [];
   failSendAfter?: number;
+  /** Thrown by the next sends (e.g. an attachment-too-large 502). */
+  failSendWith?: ApiError;
+  /** Files of every message (Felicity uploads and fake user attachments). */
+  files = new Map<
+    string,
+    { filename: string; contentType: string; size: number; sha256: string }[]
+  >();
+
+  /** A user message as Discord would deliver it (harness, tests). */
+  addUserMessage(
+    channelId: string,
+    input: {
+      content: string;
+      author: { id: string; username: string; displayName: string };
+      attachments?: MessageInfo['attachments'];
+      replyTo?: string | null;
+      guildId?: string;
+    },
+  ): MessageInfo {
+    const id = this.id();
+    const guildId =
+      input.guildId ?? this.channels.get(channelId)?.guildId ?? GUILD;
+    const message: MessageInfo = {
+      id,
+      channelId,
+      guildId,
+      url: `${channelUrl(guildId, channelId)}/${id}`,
+      author: { ...input.author, bot: false },
+      fromFelicity: false,
+      timestamp: new Date(0).toISOString(),
+      editedTimestamp: null,
+      content: input.content,
+      attachments: input.attachments ?? [],
+      embeds: [],
+      replyTo: input.replyTo ? { messageId: input.replyTo, channelId } : null,
+      reactions: [],
+    };
+    this.messageStore.set(id, message);
+    return message;
+  }
 
   makeChannel(
     id: string,
@@ -120,12 +162,9 @@ export class FakeDiscord implements AgentDiscord {
       );
     return channel;
   }
-  async send(
-    channelId: string,
-    content: string,
-    options: { replyTo?: string | undefined; suppressEmbeds?: boolean } = {},
-  ) {
-    await this.channel(channelId);
+  async send(channelId: string, content: string, options: SendOptions = {}) {
+    const channel = await this.channel(channelId);
+    if (this.failSendWith) throw this.failSendWith;
     if (
       this.failSendAfter !== undefined &&
       this.calls.filter((call) => call.op === 'send').length >=
@@ -134,11 +173,22 @@ export class FakeDiscord implements AgentDiscord {
       throw new ApiError(502, 'discord_error', 'Discord failed');
     this.calls.push({ op: 'send', channelId, args: [content, options] });
     const id = this.id();
+    const guildId = channel.guildId;
+    if (options.files?.length)
+      this.files.set(
+        id,
+        options.files.map((file) => ({
+          filename: file.name,
+          contentType: file.contentType,
+          size: file.data.length,
+          sha256: createHash('sha256').update(file.data).digest('hex'),
+        })),
+      );
     this.messageStore.set(id, {
       id,
       channelId,
-      guildId: GUILD,
-      url: `${channelUrl(GUILD, channelId)}/${id}`,
+      guildId,
+      url: `${channelUrl(guildId, channelId)}/${id}`,
       author: {
         id: BOT,
         username: 'Felicity',
@@ -151,10 +201,12 @@ export class FakeDiscord implements AgentDiscord {
       content,
       attachments: [],
       embeds: [],
-      replyTo: null,
+      replyTo: options.replyTo
+        ? { messageId: options.replyTo, channelId }
+        : null,
       reactions: [],
     });
-    return { id, url: `${channelUrl(GUILD, channelId)}/${id}` };
+    return { id, url: `${channelUrl(guildId, channelId)}/${id}` };
   }
   async edit(channelId: string, messageId: string, content: string) {
     const message = await this.message(channelId, messageId);
@@ -170,9 +222,20 @@ export class FakeDiscord implements AgentDiscord {
   }
   async react(channelId: string, messageId: string, emoji: string) {
     this.calls.push({ op: 'react', channelId, args: [messageId, emoji] });
+    const message = this.messageStore.get(messageId);
+    if (
+      message &&
+      !message.reactions.some((entry) => entry.emoji === emoji && entry.me)
+    )
+      message.reactions.push({ emoji, count: 1, me: true });
   }
   async unreact(channelId: string, messageId: string, emoji: string) {
     this.calls.push({ op: 'unreact', channelId, args: [messageId, emoji] });
+    const message = this.messageStore.get(messageId);
+    if (message)
+      message.reactions = message.reactions.filter(
+        (entry) => !(entry.emoji === emoji && entry.me),
+      );
   }
   async typing(channelId: string) {
     this.calls.push({ op: 'typing', channelId, args: [] });

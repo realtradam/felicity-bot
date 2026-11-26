@@ -29,6 +29,7 @@ import { FxTwitterSource } from './notifications/source.js';
 import { OpenAIResetMonitor } from './notifications/monitor.js';
 import { startAgent } from './agent/index.js';
 import { DispatchChat, dispatchDisabled } from './discord/dispatch-chat.js';
+import { MinahBoards, minahDisabled } from './discord/minah-boards.js';
 
 async function main() {
   const config = loadConfig();
@@ -72,6 +73,7 @@ async function main() {
       : undefined;
   const controller = new AbortController();
   if (config.agentApiProblem) logger.warn(config.agentApiProblem);
+  if (config.boardsProblem) logger.warn(config.boardsProblem);
   // A broken agent database must not take the rest of Felicity down.
   const agent = config.agentApi
     ? await startAgent({
@@ -86,6 +88,8 @@ async function main() {
       })
     : undefined;
   const dispatchChat = agent ? new DispatchChat(agent.chats) : undefined;
+  const minahBoards =
+    agent?.boards !== undefined ? new MinahBoards(agent.boards) : undefined;
   const tasks = new Set<Promise<void>>();
   const notifications = new DiscordNotifications(
     client,
@@ -175,6 +179,9 @@ async function main() {
         if (dispatchChat) {
           if (await dispatchChat.handle(message)) return;
         } else if (await dispatchDisabled(message)) return;
+        if (minahBoards) {
+          if (await minahBoards.handle(message)) return;
+        } else if (await minahDisabled(message)) return;
         if (await handleMessageCommand(message, context)) return;
         if (ai) await ai.handle(message, controller.signal);
         else await aiDisabled(message);
@@ -242,6 +249,7 @@ async function main() {
       notificationStore.removeGuild(guild.id);
       ai?.removeGuild(guild.id);
       dispatchChat?.guildRemoved(guild.id);
+      if (minahBoards) run(() => minahBoards.guildRemoved(guild.id));
     }
   });
   client.on(Events.ChannelDelete, (channel) => {
@@ -249,6 +257,7 @@ async function main() {
       notificationStore.removeChannel(channel.id);
       ai?.removeChannel(channel.id);
       dispatchChat?.channelDeleted(channel.id);
+      if (minahBoards) run(() => minahBoards.channelDeleted(channel.id));
     }
   });
   client.on(Events.ThreadDelete, (thread) => {
@@ -256,6 +265,7 @@ async function main() {
       notificationStore.removeChannel(thread.id);
       ai?.removeChannel(thread.id);
       dispatchChat?.threadDeleted(thread.id);
+      if (minahBoards) run(() => minahBoards.threadDeleted(thread.id));
     }
   });
   client.on(Events.MessageReactionRemove, (reaction) =>

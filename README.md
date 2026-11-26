@@ -112,6 +112,8 @@ Set `LOGFARE_API_KEY` in the ignored environment; `AI_CHAT_ENABLED=false` disabl
 
 Off by default (`AGENT_API_ENABLED=false`). When enabled, Felicity exposes a small REST API on port **27431**, published **only on xenifse1's Tailscale address** (`100.102.55.49`), so Dispatch agents on the tailnet can search servers/channels, read messages, send (never pinging anyone), edit her own messages, react and show typing. Requests need `Authorization: Bearer <token>`; Felicity stores only the token's SHA-256 (`AGENT_API_TOKEN_SHA256`). The same API lets the Dispatch `discord-bridge` plugin mirror a Discord thread with an existing Dispatch conversation, both ways. The full contract is in [docs/agent-api.md](docs/agent-api.md).
 
+The same listener can also mirror **Minah message boards** into Discord channels, both ways, including images (`!minah board attach <board id>`, owner only like `!dispatch`; an attached channel is dedicated to the board). It needs a separate token whose SHA-256 goes into `MINAH_BOARDS_TOKEN_SHA256` (unset = off); that token only works on `/v1/boards/*` and `/v1/health`. Minah instances poll Felicity; Felicity never calls them. `npm run boards:harness` starts an offline harness with a fake Discord for Minah-side tests. See [docs/agent-api.md §8](docs/agent-api.md#8-minah-message-boards).
+
 ```text
 !dispatch open <conversation id or prefix> [count]
 !dispatch stop

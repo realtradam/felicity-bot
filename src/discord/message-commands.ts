@@ -4,6 +4,7 @@ import {
   PermissionFlagsBits,
 } from 'discord.js';
 import type { Message } from 'discord.js';
+import { HELP_SECTION } from '../agent/boards/text.js';
 import { EmojiService } from '../emoji/service.js';
 import type { StealResult } from '../emoji/service.js';
 import { scanHistory } from '../history/scan.js';
@@ -53,6 +54,8 @@ const help = [
   '',
   '### !dispatch',
   '!dispatch help · Dispatch chat threads (owner only)',
+  '',
+  HELP_SECTION,
   '',
   '### !ai / !image',
   '!ai help · chat, channel models and history controls',

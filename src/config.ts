@@ -14,6 +14,7 @@ const schema = z.object({
   VERCEL_TOKEN: z.string().trim().optional(),
   AGENT_API_ENABLED: z.enum(['true', 'false']).default('false'),
   AGENT_API_TOKEN_SHA256: z.string().trim().optional(),
+  MINAH_BOARDS_TOKEN_SHA256: z.string().trim().optional(),
   AGENT_API_HOST: z.string().trim().min(1).default('0.0.0.0'),
   AGENT_API_PORT: z.coerce.number().int().min(1).max(65535).default(27431),
   PREVIEW_CACHE_SIZE: z.coerce.number().int().min(10).max(2000).default(100),
@@ -33,6 +34,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     throw new Error(`Missing or invalid configuration: ${keys.join(', ')}`);
   }
   const tokenSha256 = parseTokenHash(result.data.AGENT_API_TOKEN_SHA256);
+  const boardsTokenSha256 = parseTokenHash(
+    result.data.MINAH_BOARDS_TOKEN_SHA256,
+  );
   const agentEnabled = result.data.AGENT_API_ENABLED === 'true';
   const gatewayKey = result.data.AI_GATEWAY_API_KEY || result.data.VERCEL_TOKEN;
   return {
@@ -55,11 +59,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
             host: result.data.AGENT_API_HOST,
             port: result.data.AGENT_API_PORT,
             tokenSha256,
+            // Minah message boards (docs/agent-api.md §8): same listener, separate token.
+            ...(boardsTokenSha256 ? { boardsTokenSha256 } : {}),
           }
         : undefined,
     agentApiProblem:
       agentEnabled && !tokenSha256
         ? 'AGENT_API_ENABLED=true but AGENT_API_TOKEN_SHA256 is missing or not 64 hex characters; the agent API stays off'
+        : undefined,
+    boardsProblem:
+      agentEnabled && tokenSha256 && !boardsTokenSha256
+        ? 'Minah boards disabled: MINAH_BOARDS_TOKEN_SHA256 is missing or not 64 hex characters.'
         : undefined,
     previewCacheSize: result.data.PREVIEW_CACHE_SIZE,
     token: result.data.DISCORD_TOKEN,

@@ -83,6 +83,19 @@ export interface SentMessage {
   url: string;
 }
 
+/** A file Felicity uploads with a message (board images, IMG-A). */
+export interface OutgoingFile {
+  name: string;
+  data: Buffer;
+  contentType: string;
+}
+
+export interface SendOptions {
+  replyTo?: string | undefined;
+  suppressEmbeds?: boolean;
+  files?: OutgoingFile[];
+}
+
 export interface MessageQuery {
   limit: number;
   before?: string;
@@ -109,7 +122,7 @@ export interface AgentDiscord {
   send(
     channelId: string,
     content: string,
-    options?: { replyTo?: string | undefined; suppressEmbeds?: boolean },
+    options?: SendOptions,
   ): Promise<SentMessage>;
   edit(
     channelId: string,
@@ -172,6 +185,12 @@ export function mapDiscordError(error: unknown, what: string): never {
   if (error instanceof ApiError) throw error;
   if (error instanceof DiscordAPIError) {
     const code = Number(error.code);
+    if (code === 40005)
+      throw new ApiError(
+        502,
+        'discord_error',
+        'Discord rejected an attachment as too large',
+      );
     if ([10003, 10004, 10008, 10013].includes(code))
       throw notFound(`${what} not found or not visible to Felicity`);
     if (code === 10014)
@@ -502,11 +521,7 @@ export class DiscordAdapter implements AgentDiscord {
     }
   }
 
-  async send(
-    channelId: string,
-    content: string,
-    options: { replyTo?: string | undefined; suppressEmbeds?: boolean } = {},
-  ) {
+  async send(channelId: string, content: string, options: SendOptions = {}) {
     const { channel } = await this.withMe(channelId);
     const target = this.messageChannel(channel);
     const payload: MessageCreateOptions = {
@@ -519,6 +534,12 @@ export class DiscordAdapter implements AgentDiscord {
         failIfNotExists: false,
       };
     if (options.suppressEmbeds) payload.flags = MessageFlags.SuppressEmbeds;
+    if (options.files?.length)
+      payload.files = options.files.map((file) => ({
+        attachment: file.data,
+        name: file.name,
+        contentType: file.contentType,
+      }));
     try {
       const sent = await target.send(payload);
       return { id: sent.id, url: sent.url };

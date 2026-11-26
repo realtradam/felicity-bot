@@ -1,3 +1,4 @@
+import type { IncomingHttpHeaders } from 'node:http';
 import type { z } from 'zod';
 
 export class ApiError extends Error {
@@ -20,12 +21,23 @@ export interface ApiRequest {
   query: URLSearchParams;
   body: unknown;
   signal: AbortSignal;
+  /** Request headers (only set by the server; tests may omit them). */
+  headers?: IncomingHttpHeaders;
+  /** The raw body of routes registered with `rawBodyLimit`. */
+  rawBody?: Buffer;
 }
 
 export interface ApiResponse {
   status: number;
   body?: unknown;
+  /** Raw bytes instead of JSON (`headers` must then carry the content type). */
+  raw?: Buffer;
   headers?: Record<string, string>;
+}
+
+export interface RouteOptions {
+  /** Read the body as raw bytes up to this many bytes instead of JSON (64 KiB). */
+  rawBodyLimit?: number;
 }
 
 export type Handler = (request: ApiRequest) => Promise<ApiResponse>;
@@ -34,10 +46,15 @@ interface Route {
   method: string;
   segments: string[];
   handler: Handler;
+  options: RouteOptions;
 }
 
 export type RouteMatch =
-  | { handler: Handler; params: Record<string, string> }
+  | {
+      handler: Handler;
+      params: Record<string, string>;
+      options: RouteOptions;
+    }
   | 'method_not_allowed'
   | undefined;
 
@@ -45,11 +62,17 @@ export type RouteMatch =
 export class Router {
   private readonly routes: Route[] = [];
 
-  add(method: string, pattern: string, handler: Handler): this {
+  add(
+    method: string,
+    pattern: string,
+    handler: Handler,
+    options: RouteOptions = {},
+  ): this {
     this.routes.push({
       method: method.toUpperCase(),
       segments: pattern.split('/').filter(Boolean),
       handler,
+      options,
     });
     return this;
   }
@@ -79,7 +102,7 @@ export class Router {
       if (!ok) continue;
       pathMatched = true;
       if (route.method === method.toUpperCase())
-        return { handler: route.handler, params };
+        return { handler: route.handler, params, options: route.options };
     }
     return pathMatched ? 'method_not_allowed' : undefined;
   }

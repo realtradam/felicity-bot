@@ -13,6 +13,8 @@ export function createLogger(level: string) {
       'UMANS_API_KEY',
       'searchApiKey',
       'AGENT_API_TOKEN_SHA256',
+      'MINAH_BOARDS_TOKEN_SHA256',
+      'boardsTokenSha256',
       'tokenSha256',
       'authorization',
       'headers.authorization',

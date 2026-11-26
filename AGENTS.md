@@ -15,7 +15,7 @@ Before starting/resuming production, run `./bin/down` and confirm the local `fel
 
 ## Dispatch agent API and chat threads
 
-- The **only** caller gate is `!dispatch` restricted mode: the owner ID is hard-coded once in `src/agent/owner.ts` (`121809694691033089`), plus the owner's per-thread `!dispatch allow` list. It exists because chat threads drive a full-power agent on the owner's machine. Do not widen it, and do not copy it into other features.
+- The **only** caller gate is `!dispatch` restricted mode: the owner ID is hard-coded once in `src/agent/owner.ts` (`121809694691033089`), plus the owner's per-thread `!dispatch allow` list. It exists because chat threads drive a full-power agent on the owner's machine. Do not widen it, and do not copy it into other features. **Exception:** the Minah board bridge (`!minah board`) uses the same owner gate (`isOwner`, same restricted reply) for the same reason — propagated messages wake agents on the owner's machine. Reuse `src/agent/owner.ts`; never add a second owner id.
 - The agent API is **off by default** (`AGENT_API_ENABLED=false`) because pushes to `main` auto-deploy. Only the token's SHA-256 (`AGENT_API_TOKEN_SHA256`) goes into Felicity's environment; the token itself lives in Dispatch's `/etc/dispatch/env`. Never print, log or commit either.
 - Port 27431 is published only on `100.102.55.49` (prod, xenifse1's Tailscale IP) and `127.0.0.1` (dev). Never publish it on `0.0.0.0` or behind a Dokploy domain; `./bin/validate-compose` enforces this.
 - `docs/agent-api.md` is the REST contract shared with Dispatch's `discord-bridge` plugin. Bump its contract version and tell the Dispatch side about any change.
