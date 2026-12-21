@@ -1,5 +1,71 @@
 import { describe, expect, it } from 'vitest';
-import { splitMessage, truncateMiddle } from './split.js';
+import {
+  splitMarkdown,
+  splitMessage,
+  truncateMiddle,
+  type SplitPart,
+} from './split.js';
+
+/** The pre-markdown splitter, kept as the reference for text without markdown. */
+function plainSplit(text: string, max = 2000): string[] {
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    let end = max;
+    const newline = rest.lastIndexOf('\n', max - 1);
+    if (newline >= Math.floor(max * 0.75)) end = newline + 1;
+    else {
+      const code = rest.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end--;
+    }
+    chunks.push(rest.slice(0, end));
+    rest = rest.slice(end);
+  }
+  chunks.push(rest);
+  return chunks.filter((chunk, index) => index === 0 || chunk.trim() !== '');
+}
+
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Removes the inserted markers from one part. */
+function strip(part: SplitPart): string {
+  const { content, open, openAt, close, closeAt } = part;
+  expect(content.slice(openAt, openAt + open.length)).toBe(open);
+  expect(content.slice(closeAt, closeAt + close.length)).toBe(close);
+  return (
+    content.slice(0, openAt) +
+    content.slice(openAt + open.length, closeAt) +
+    content.slice(closeAt + close.length)
+  );
+}
+
+/** Invariants every split must keep; returns the parts. */
+function checked(text: string, max: number): SplitPart[] {
+  const parts = splitMarkdown(text, max);
+  for (const part of parts) {
+    expect(part.content.length).toBeLessThanOrEqual(max);
+    if (text) expect(part.body).not.toBe('');
+    expect(strip(part)).toBe(part.body);
+    if (!LONE_SURROGATE.test(text))
+      expect(part.content).not.toMatch(LONE_SURROGATE);
+  }
+  expect(parts.map((part) => part.body).join('')).toBe(text);
+  for (const chunk of splitMessage(text, max)) {
+    expect(chunk.length).toBeLessThanOrEqual(max);
+    // Whitespace-only input comes back unchanged, as before; anything else never yields one.
+    if (text.trim()) expect(chunk.trim()).not.toBe('');
+  }
+  return parts;
+}
+
+/** Deterministic PRNG for the property tests. */
+function random(seed: number): () => number {
+  return () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed / 0x80000000;
+  };
+}
 
 describe('splitMessage', () => {
   it('keeps short text as one chunk', () => {
@@ -32,6 +98,183 @@ describe('splitMessage', () => {
   it('drops a trailing whitespace-only chunk Discord would reject', () => {
     const chunks = splitMessage(`${'a'.repeat(2000)}\n\n`);
     expect(chunks).toEqual(['a'.repeat(2000)]);
+  });
+
+  it('splits text without markdown exactly as the plain splitter', () => {
+    const next = random(7);
+    const alphabet = ['a', 'b', ' ', '\n', '😀', 'é', '.', '-'];
+    for (let round = 0; round < 200; round++) {
+      const length = Math.floor(next() * 6000);
+      let text = '';
+      for (let i = 0; i < length; i++)
+        text += alphabet[Math.floor(next() * alphabet.length)];
+      const max = round % 2 ? 2000 : 50 + Math.floor(next() * 200);
+      const plain = plainSplit(text, max);
+      if (plain.some((chunk) => chunk.trim() === '') && plain.length > 1)
+        continue;
+      expect(splitMessage(text, max)).toEqual(plain);
+    }
+  });
+});
+
+describe('splitMessage markdown', () => {
+  const codeLines = (count: number) =>
+    Array.from({ length: count }, (_, i) => `const value${i} = ${i};\n`).join(
+      '',
+    );
+
+  it('closes and reopens a fenced code block with its language across 2 chunks', () => {
+    const text = `Result:\n\`\`\`ts\n${codeLines(12)}\`\`\`\ndone`;
+    const parts = checked(text, 200);
+    const chunks = splitMessage(text, 200);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]!.startsWith('Result:\n```ts\n')).toBe(true);
+    expect(chunks[0]!.endsWith('\n```')).toBe(true);
+    expect(parts[0]!.close).toBe('```');
+    expect(chunks[1]!.startsWith('```ts\nconst value')).toBe(true);
+    expect(parts[1]!.open).toBe('```ts\n');
+    expect(chunks[1]!.endsWith('```\ndone')).toBe(true);
+  });
+
+  it('carries a fenced code block across 3 chunks', () => {
+    const text = `\`\`\`python\n${codeLines(25)}\`\`\``;
+    const parts = checked(text, 200);
+    expect(parts).toHaveLength(3);
+    expect(parts[0]!.content.endsWith('\n```')).toBe(true);
+    expect(parts[1]!.content.startsWith('```python\n')).toBe(true);
+    expect(parts[1]!.content.endsWith('\n```')).toBe(true);
+    expect(parts[2]!.content.startsWith('```python\n')).toBe(true);
+    // Splits fall on the code's own newlines, so no line is broken.
+    for (const part of parts)
+      expect(part.body.endsWith('\n') || part === parts[2]).toBe(true);
+  });
+
+  it('adds a newline before the closing fence when a code line must be cut', () => {
+    const text = `~~~\n${'x'.repeat(300)}\n~~~`;
+    const parts = checked(text, 120);
+    expect(parts[0]!.close).toBe('\n~~~');
+    expect(parts[1]!.open).toBe('~~~\n');
+    expect(parts[1]!.content.startsWith('~~~\nxxx')).toBe(true);
+  });
+
+  it('prefers splitting before a code block over splitting inside it', () => {
+    const text = `${'word '.repeat(240)}\n\`\`\`\n${codeLines(80)}\`\`\``;
+    const parts = checked(text, 2000);
+    expect(parts[0]!.body).toBe(`${'word '.repeat(240)}\n`);
+    expect(parts[0]!.close).toBe('');
+  });
+
+  for (const marker of ['**', '*', '_', '__', '~~', '||', '`']) {
+    it(`closes and reopens ${marker} across a boundary`, () => {
+      const words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa';
+      const text = `Intro ${marker}${words}${marker} outro.`;
+      const parts = checked(text, 40);
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts[0]!.close).toBe(marker);
+      // The closing marker hugs the last word (Discord ignores `word **`).
+      const first = parts[0]!.content.trimEnd();
+      expect(first.endsWith(marker)).toBe(true);
+      expect(first.at(-marker.length - 1)).toMatch(/[a-z]/);
+      expect(parts[1]!.open).toBe(marker);
+      expect(parts[1]!.content.trimStart()).toBe(
+        `${marker}${parts[1]!.body.trimStart()}`,
+      );
+      expect(parts.at(-1)!.content.endsWith(`${marker} outro.`)).toBe(true);
+    });
+  }
+
+  it('closes nested markers innermost first and reopens outermost first', () => {
+    const text = `**bold ||spoiler ${'words '.repeat(12)}end|| tail**`;
+    const parts = checked(text, 50);
+    expect(parts[0]!.close).toBe('||**');
+    expect(parts[1]!.open).toBe('**||');
+    const nested = `**bold *italic ${'words '.repeat(12)}end* tail**`;
+    const nestedParts = checked(nested, 50);
+    expect(nestedParts[0]!.close).toBe('***');
+    expect(nestedParts[0]!.content).toMatch(/^\*\*bold \*italic .*\S\*\*\*$/);
+    expect(nestedParts[1]!.open).toBe('***');
+  });
+
+  it('ignores formatting markers inside code', () => {
+    const fenced = `\`\`\`\n**not bold ${'x '.repeat(60)}\n_still code ${'y '.repeat(60)}\n\`\`\``;
+    for (const part of checked(fenced, 100)) {
+      expect(part.open.replace(/`/g, '').trim()).toBe('');
+      expect(part.close.replace(/`/g, '').trim()).toBe('');
+    }
+    const inline = `\`a ** b ${'c '.repeat(40)} _ d\` and more`;
+    const parts = checked(inline, 50);
+    expect(parts[0]!.close).toBe('`');
+    expect(parts[1]!.open).toBe('`');
+  });
+
+  it('does not close or reopen unpaired or escaped markers', () => {
+    const texts = [
+      `2 * 3 = 6 and *unclosed ${'words '.repeat(40)}`,
+      `\\*escaped ${'words '.repeat(40)} end*`,
+      `snake_case_name ${'words '.repeat(40)} other_name`,
+      `\`\`\`ts\n${'unclosed fence '.repeat(20)}`,
+    ];
+    for (const text of texts) {
+      const parts = checked(text, 60);
+      expect(parts.length).toBeGreaterThan(1);
+      for (const part of parts) {
+        expect(part.open).toBe('');
+        expect(part.close).toBe('');
+      }
+    }
+  });
+
+  it('keeps chunks within 2,000 characters including the added markers', () => {
+    const bold = `**${'a'.repeat(4500)}**`;
+    const chunks = splitMessage(bold);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 2000, 512]);
+    expect(chunks[0]).toBe(`**${'a'.repeat(1996)}**`);
+    expect(chunks[1]).toBe(`**${'a'.repeat(1996)}**`);
+    checked(bold, 2000);
+
+    const fence = `\`\`\`javascript\n${'b'.repeat(5000)}\n\`\`\``;
+    const parts = checked(fence, 2000);
+    expect(parts[0]!.content.length).toBe(2000);
+    expect(parts[1]!.content.length).toBe(2000);
+    expect(parts[1]!.content.startsWith('```javascript\nbbb')).toBe(true);
+    expect(parts[1]!.content.endsWith('b\n```')).toBe(true);
+  });
+
+  it('never splits surrogate pairs inside formatting', () => {
+    const text = `||${'😀'.repeat(1500)}||`;
+    const parts = checked(text, 2000);
+    expect(parts[0]!.content.length).toBeLessThanOrEqual(2000);
+    expect(parts[0]!.content.endsWith('😀||')).toBe(true);
+    expect(parts[1]!.content.startsWith('||😀')).toBe(true);
+  });
+
+  it('keeps the invariants for random markdown', () => {
+    const next = random(42);
+    const alphabet = [
+      'a',
+      'b',
+      ' ',
+      '\n',
+      '*',
+      '**',
+      '_',
+      '__',
+      '~~',
+      '||',
+      '`',
+      '```',
+      '```ts\n',
+      '\n```\n',
+      '\\',
+      '😀',
+    ];
+    for (let round = 0; round < 300; round++) {
+      const length = Math.floor(next() * 400);
+      let text = '';
+      for (let i = 0; i < length; i++)
+        text += alphabet[Math.floor(next() * alphabet.length)];
+      checked(text, 20 + Math.floor(next() * 80));
+    }
   });
 });
 
