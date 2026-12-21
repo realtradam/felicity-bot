@@ -59,6 +59,78 @@ function checked(text: string, max: number): SplitPart[] {
   return parts;
 }
 
+/**
+ * Reference for how Discord pairs backticks (its codeBlock and inlineCode rules, tried at
+ * every unescaped backtick, code block first; see split.ts). One class per character:
+ * B in a ``` code block, I in inline code, T text.
+ */
+function discordCode(text: string): string {
+  const classes: string[] = new Array<string>(text.length).fill('T');
+  for (let i = 0; i < text.length;) {
+    if (text[i] === '\\') {
+      i += i + 1 < text.length && /[^0-9A-Za-z\s]/.test(text[i + 1]!) ? 2 : 1;
+      continue;
+    }
+    if (text[i] !== '`') {
+      i++;
+      continue;
+    }
+    const rest = text.slice(i);
+    const block = /^```(?:([a-z0-9_+\-.#]+?)\n)?\n*([^\n][^]*?)\n*```/i.exec(
+      rest,
+    );
+    const match = block ?? /^(`+)([\s\S]*?[^`])\1(?!`)/.exec(rest);
+    if (!match) {
+      i++;
+      continue;
+    }
+    classes.fill(block ? 'B' : 'I', i, i + match[0].length);
+    i += match[0].length;
+  }
+  return classes.join('');
+}
+
+/** Contents of the ``` code blocks Discord sees in a message. */
+function codeBlocks(text: string): string[] {
+  const classes = discordCode(text);
+  const blocks: string[] = [];
+  for (const match of classes.matchAll(/B+/g)) {
+    const found = /^```(?:([a-z0-9_+\-.#]+?)\n)?\n*([^\n][^]*?)\n*```$/i.exec(
+      text.slice(match.index, match.index + match[0].length),
+    );
+    if (found) blocks.push(found[2]!);
+  }
+  return blocks;
+}
+
+/**
+ * Every non-whitespace character of the original is in the same kind of code (or text)
+ * in its chunk as Discord would show it in the unsplit text.
+ */
+function expectSameCode(text: string, parts: SplitPart[]): void {
+  const original = discordCode(text);
+  let offset = 0;
+  const mismatches: string[] = [];
+  parts.forEach((part, index) => {
+    const chunk = discordCode(part.content);
+    const added = (at: number) =>
+      (at >= part.openAt && at < part.openAt + part.open.length) ||
+      (at >= part.closeAt && at < part.closeAt + part.close.length);
+    let body = 0;
+    for (let at = 0; at < part.content.length; at++) {
+      if (added(at)) continue;
+      const char = part.content[at]!;
+      if (!/\s/.test(char) && chunk[at] !== original[offset + body])
+        mismatches.push(
+          `chunk ${index} char ${JSON.stringify(char)} at ${offset + body}: ${chunk[at]} vs ${original[offset + body]}`,
+        );
+      body++;
+    }
+    offset += part.body.length;
+  });
+  expect(mismatches, JSON.stringify(parts.map((p) => p.content))).toEqual([]);
+}
+
 /** Deterministic PRNG for the property tests. */
 function random(seed: number): () => number {
   return () => {
@@ -150,11 +222,78 @@ describe('splitMessage markdown', () => {
   });
 
   it('adds a newline before the closing fence when a code line must be cut', () => {
-    const text = `~~~\n${'x'.repeat(300)}\n~~~`;
+    const text = `\`\`\`\n${'x'.repeat(300)}\n\`\`\``;
     const parts = checked(text, 120);
-    expect(parts[0]!.close).toBe('\n~~~');
-    expect(parts[1]!.open).toBe('~~~\n');
-    expect(parts[1]!.content.startsWith('~~~\nxxx')).toBe(true);
+    expect(parts[0]!.close).toBe('\n```');
+    expect(parts[1]!.open).toBe('```\n');
+    expect(parts[1]!.content.startsWith('```\nxxx')).toBe(true);
+    expectSameCode(text, parts);
+  });
+
+  it('treats ~~~ as text, since Discord has no ~~~ code blocks', () => {
+    const text = `~~~\n${'x '.repeat(150)}\n~~~`;
+    for (const part of checked(text, 120)) {
+      expect(part.open).toBe('');
+      expect(part.close).toBe('');
+    }
+  });
+
+  // Live bug: Discord paired a mid-sentence ``` with the opening fence of the real block.
+  const postLines = Array.from(
+    { length: 30 },
+    (_, i) => `/* step ${i} */ buffer[${i}] = mix(buffer[${i}], key);\n`,
+  ).join('');
+  const intro = `${'The splitter keeps code fences balanced across messages. '.repeat(10)}\n`;
+
+  it('pairs a mid-line ``` with the next ``` as Discord does (long post)', () => {
+    const text = `${intro}It closes in part 1 and reopens as \`\`\`c in part 2.\n\`\`\`c\n${postLines}\`\`\`\nThat is all.`;
+    expect(text.length).toBeGreaterThan(2000);
+    const parts = checked(text, 2000);
+    expect(parts).toHaveLength(2);
+    // The boundary is inside the 30-line block, which Discord shows as text, not code:
+    // no code markers are added (Discord's `*/ … /*` italics are carried over as such).
+    expect(parts[0]!.body).toContain('/* step 0 */');
+    expect(parts[1]!.body).toContain('/* step 29 */');
+    for (const part of parts) {
+      expect(part.open).not.toContain('`');
+      expect(part.close).not.toContain('`');
+    }
+    // Chunk 1: the mid-line ``` pairs with the block's opener; the code is " c in part 2."
+    expect(codeBlocks(text)).toEqual(['c in part 2.']);
+    expect(codeBlocks(parts[0]!.content)).toEqual(['c in part 2.']);
+    // Chunk 2: the block's closing ``` has no partner, as in the unsplit text.
+    expect(codeBlocks(parts[1]!.content)).toEqual([]);
+    expectSameCode(text, parts);
+  });
+
+  it('reopens the real block with its language when the mid-line ``` is closed', () => {
+    const text = `${intro}It closes in part 1 and reopens as \`\`\`c\`\`\` in part 2.\n\`\`\`c\n${postLines}\`\`\`\nThat is all.`;
+    const parts = checked(text, 2000);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]!.close).toBe('```');
+    expect(parts[0]!.content.endsWith('\n```')).toBe(true);
+    expect(parts[1]!.open).toBe('```c\n');
+    const first = codeBlocks(parts[0]!.content);
+    const second = codeBlocks(parts[1]!.content);
+    expect(first[0]).toBe('c');
+    expect(first[1]!.startsWith('/* step 0 */')).toBe(true);
+    expect(second).toHaveLength(1);
+    expect(`${first[1]}\n${second[0]}\n`).toBe(postLines);
+    expectSameCode(text, parts);
+  });
+
+  it('closes and reopens inline ```code``` on one line across a boundary', () => {
+    const command = 'npm run build -- --filter app --watch '.repeat(4).trim();
+    const text = `Run \`\`\`${command}\`\`\` to rebuild.`;
+    const parts = checked(text, 80);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts[0]!.close).toBe('\n```');
+    expect(parts[1]!.open).toBe('```\n');
+    expect(parts.at(-1)!.content.endsWith('``` to rebuild.')).toBe(true);
+    const pieces = parts.flatMap((part) => codeBlocks(part.content));
+    expect(pieces).toHaveLength(parts.length);
+    expect(pieces.join('')).toBe(command);
+    expectSameCode(text, parts);
   });
 
   it('prefers splitting before a code block over splitting inside it', () => {
@@ -268,13 +407,30 @@ describe('splitMessage markdown', () => {
       '\\',
       '😀',
     ];
+    let compared = 0;
     for (let round = 0; round < 300; round++) {
       const length = Math.floor(next() * 400);
       let text = '';
       for (let i = 0; i < length; i++)
         text += alphabet[Math.floor(next() * alphabet.length)];
-      checked(text, 20 + Math.floor(next() * 80));
+      const max = 20 + Math.floor(next() * 80);
+      const parts = checked(text, max);
+      // A plain fallback split (no valid boundary within max, e.g. a long run of backticks
+      // and markers) cuts exactly at max and adds no markers, so code can change there;
+      // compare the rest.
+      const code = (marker: string) => marker.includes('`');
+      const fallback = parts.some(
+        (part, i) =>
+          i + 1 < parts.length &&
+          (code(part.close) !== code(parts[i + 1]!.open) ||
+            (part.content === part.body && part.body.length === max)),
+      );
+      if (fallback) continue;
+      expectSameCode(text, parts);
+      compared++;
     }
+    // 221 of 300 with this seed; the rest hit the fallback with a small max.
+    expect(compared).toBeGreaterThan(200);
   });
 });
 

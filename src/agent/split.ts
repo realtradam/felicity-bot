@@ -15,17 +15,18 @@ export interface SplitPart {
   closeAt: number;
 }
 
-/** A paired markdown span: a fenced code block or an inline marker pair. */
+/** A paired markdown span: a code block, an inline code span or an inline marker pair. */
 interface Span {
   /** Opening marker [os, oe) and closing marker [cs, ce) in the text. */
   os: number;
   oe: number;
   cs: number;
   ce: number;
-  /** Closes the span at a chunk end (`**`, `` ` ``, the fence run). */
+  /** Closes the span at a chunk end (`**`, `` ` ``, ```` ``` ````). */
   marker: string;
-  /** Reopens it at the next chunk start (the marker, or the whole fence line). */
+  /** Reopens it at the next chunk start (the marker, or ```` ``` ```` with its language line). */
   reopen: string;
+  /** A ```` ``` ```` code block (Discord renders it as a block wherever it starts). */
   fence: boolean;
   parent: number;
 }
@@ -38,51 +39,80 @@ interface Analysis {
   blocked: Uint8Array;
 }
 
-const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+/*
+ * Discord's code rules (its client parser is simple-markdown with Discord rules; see
+ * https://gist.github.com/nurdism/a6baac5dcaadff024b58f0c7f6101239, "a faithful
+ * recreation of discord flavored markdown as of 2024"). Both are tried, code block
+ * first, at every backtick that is not escaped or already inside code, whether or not it
+ * starts a line: a ``` pairs with the next ``` anywhere (lazy), and the language is only
+ * taken when ``` is directly followed by a word and a newline. Discord has no ~~~ fence
+ * rule, so ~~~ is plain text. Escape is simple-markdown's `\` + non-alphanumeric.
+ */
+const CODE_BLOCK = /```(?:([a-z0-9_+\-.#]+?)\n)?\n*([^\n][^]*?)\n*```/iy;
+const INLINE_CODE = /(`+)([\s\S]*?[^`])\1(?!`)/y;
+const ESCAPABLE = /[^0-9A-Za-z\s]/;
 const MARKER_CHARS = '*_~|`';
 const PUNCT = /[!-/:-@[-`{-~]/;
 const SPACE = /\s/;
 const ALNUM = /[\p{L}\p{N}]/u;
 
-/** Fenced code blocks (``` or ~~~) whose closing fence exists; unclosed fences are plain text. */
-function findFences(text: string): Span[] {
-  const lines: { start: number; end: number }[] = [];
-  for (let start = 0; ;) {
-    const newline = text.indexOf('\n', start);
-    const end = newline < 0 ? text.length : newline;
-    lines.push({ start, end });
-    if (newline < 0) break;
-    start = newline + 1;
-  }
-  const fences: Span[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const open = FENCE_OPEN.exec(text.slice(line.start, line.end));
-    if (!open) continue;
-    const run = open[2]!;
-    if (run[0] === '`' && open[3]!.includes('`')) continue;
-    for (let j = i + 1; j < lines.length; j++) {
-      const close = FENCE_CLOSE.exec(
-        text.slice(lines[j]!.start, lines[j]!.end),
-      );
-      if (!close || close[1]![0] !== run[0] || close[1]!.length < run.length)
-        continue;
-      fences.push({
-        os: line.start,
-        oe: line.end + 1,
-        cs: lines[j]!.start,
-        ce: lines[j]!.end,
-        marker: run,
-        reopen: text.slice(line.start, line.end + 1),
+/**
+ * Code as Discord pairs it, scanning left to right: ``` code blocks (fence) and inline
+ * `code` spans. A backtick that pairs with nothing is plain text (no markers are added).
+ */
+function findCode(text: string): Span[] {
+  const spans: Span[] = [];
+  for (let i = 0; i < text.length;) {
+    const char = text[i]!;
+    if (char === '\\') {
+      i += i + 1 < text.length && ESCAPABLE.test(text[i + 1]!) ? 2 : 1;
+      continue;
+    }
+    if (char !== '`') {
+      i++;
+      continue;
+    }
+    CODE_BLOCK.lastIndex = i;
+    const block = CODE_BLOCK.exec(text);
+    if (block) {
+      const lang = block[1];
+      let oe = i + 3 + (lang === undefined ? 0 : lang.length + 1);
+      while (text[oe] === '\n') oe++;
+      const ce = i + block[0].length;
+      spans.push({
+        os: i,
+        oe,
+        cs: oe + block[2]!.length,
+        ce,
+        marker: '```',
+        // `\n` keeps the next chunk's first word from becoming a language tag.
+        reopen: lang === undefined ? '```\n' : `\`\`\`${lang}\n`,
         fence: true,
         parent: -1,
       });
-      i = j;
-      break;
+      i = ce;
+      continue;
     }
+    INLINE_CODE.lastIndex = i;
+    const inline = INLINE_CODE.exec(text);
+    if (inline) {
+      const run = inline[1]!;
+      spans.push({
+        os: i,
+        oe: i + run.length,
+        cs: i + run.length + inline[2]!.length,
+        ce: i + inline[0].length,
+        marker: run,
+        reopen: run,
+        fence: false,
+        parent: -1,
+      });
+      i += inline[0].length;
+      continue;
+    }
+    i++;
   }
-  return fences;
+  return spans;
 }
 
 function runLength(
@@ -96,34 +126,17 @@ function runLength(
   return n;
 }
 
-/** Start of the next backtick run of exactly `n` in [from, end), or -1. */
-function findBacktickRun(
-  text: string,
-  from: number,
-  end: number,
-  n: number,
-): number {
-  for (let i = from; i < end;) {
-    if (text[i] !== '`') {
-      i++;
-      continue;
-    }
-    const length = runLength(text, i, end, '`');
-    if (length === n) return i;
-    i += length;
-  }
-  return -1;
-}
-
 /**
- * Inline markers in [start, end) (text outside fenced blocks). Code spans are atomic;
- * `\` escapes; a marker only counts when it pairs with a later closing marker, and
- * pairs that would cross another pair are dropped, so the result is properly nested.
+ * Inline markers in [start, end) (text outside code blocks). Inline code spans (from
+ * {@link findCode}, keyed by start) are atomic; other backticks are plain text. `\`
+ * escapes; a marker only counts when it pairs with a later closing marker, and pairs
+ * that would cross another pair are dropped, so the result is properly nested.
  */
 function findInline(
   text: string,
   start: number,
   end: number,
+  code: Map<number, Span>,
   spans: Span[],
 ): void {
   const stack: { char: string; length: number; os: number }[] = [];
@@ -146,13 +159,11 @@ function findInline(
       continue;
     }
     if (char === '`') {
-      const n = runLength(text, i, end, '`');
-      const close = findBacktickRun(text, i + n, end, n);
-      if (close < 0) i += n;
-      else {
-        pair(i, close, '`'.repeat(n));
-        i = close + n;
-      }
+      const span = code.get(i);
+      if (span && span.ce <= end) {
+        spans.push(span);
+        i = span.ce;
+      } else i++;
       continue;
     }
     if (!'*_~|'.includes(char)) {
@@ -198,14 +209,18 @@ function findInline(
 }
 
 function analyse(text: string): Analysis {
-  const fences = findFences(text);
+  const code = findCode(text);
+  const fences = code.filter((span) => span.fence);
+  const inlineCode = new Map(
+    code.filter((span) => !span.fence).map((span) => [span.os, span]),
+  );
   const spans: Span[] = [...fences];
   let from = 0;
   for (const fence of fences) {
-    findInline(text, from, fence.os, spans);
+    findInline(text, from, fence.os, inlineCode, spans);
     from = fence.ce;
   }
-  findInline(text, from, text.length, spans);
+  findInline(text, from, text.length, inlineCode, spans);
   spans.sort((a, b) => a.os - b.os || b.ce - a.ce);
 
   const n = text.length;
@@ -217,7 +232,12 @@ function analyse(text: string): Analysis {
       open.pop();
     span.parent = open.length ? open[open.length - 1]! : -1;
     open.push(index);
-    for (let p = span.oe + 1; p < span.cs; p++) innermost[p] = index;
+    for (let p = span.oe + 1; p < span.cs; p++) {
+      innermost[p] = index;
+      // An added marker next to a backtick would change the run Discord pairs.
+      if (span.marker[0] === '`' && (text[p - 1] === '`' || text[p] === '`'))
+        blocked[p] = 1;
+    }
     for (let p = span.os + 1; p <= span.oe; p++) blocked[p] = 1;
     for (let p = span.cs; p < span.ce; p++) blocked[p] = 1;
   });
@@ -294,13 +314,15 @@ function buildPart(
     .reverse()
     .join('');
   if (closing[0]?.fence && !body.endsWith('\n')) close = `\n${close}`;
-  // Inline markers hug the text: Discord ignores `** text` / `text **`.
+  // Inline markers hug the text: Discord ignores `** text` / `text **`. Code (always the
+  // innermost span) keeps its whitespace, and a backtick marker must not touch a backtick.
+  const code = (spans: Span[]) => spans.at(-1)?.marker[0] === '`';
   const lead =
-    opening.length && !opening[0]!.fence
+    opening.length && !code(opening)
       ? body.length - body.trimStart().length
       : 0;
   const tail =
-    closing.length && !closing[0]!.fence ? body.trimEnd().length : body.length;
+    closing.length && !code(closing) ? body.trimEnd().length : body.length;
   const content =
     body.slice(0, lead) +
     open +
@@ -319,12 +341,13 @@ function buildPart(
 
 /**
  * Markdown-aware split. Each chunk is ≤ `max` including inserted markers. A chunk boundary
- * inside a fenced code block closes the fence at the chunk end and reopens it (with its
- * language line) at the next start; inline markers (`**`, `*`, `_`, `__`, `~~`, `||`,
- * `` ` ``) open at the boundary are closed innermost first and reopened outermost first.
- * Only markers with a later closing partner count; code is never parsed for formatting.
- * Prefers ending after a newline in the chunk's last quarter (outside code when possible);
- * never splits a surrogate pair, a marker or a fence line. Text without markdown splits
+ * inside a ``` code block (paired as Discord pairs it, also mid-line; see
+ * {@link findCode}) closes it at the chunk end and reopens it (with its language line) at
+ * the next start; inline markers (`**`, `*`, `_`, `__`, `~~`, `||`, `` ` ``) open at the
+ * boundary are closed innermost first and reopened outermost first. Only markers with a
+ * later closing partner count; code is never parsed for formatting. Prefers ending after
+ * a newline in the chunk's last quarter (outside code when possible); never splits a
+ * surrogate pair, a marker, a code opener or a backtick run. Text without markdown splits
  * exactly as a plain lossless split.
  */
 export function splitMarkdown(text: string, max = DISCORD_LIMIT): SplitPart[] {
