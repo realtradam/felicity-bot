@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { ApiError, notFound } from './http.js';
 import type {
   AgentDiscord,
@@ -9,7 +10,7 @@ import type {
   MessageQuery,
   SendOptions,
 } from './discord.js';
-import { channelUrl } from './discord.js';
+import { UploadTooLargeError, channelUrl } from './discord.js';
 
 export const GUILD = '100000000000000001';
 export const CHANNEL = '200000000000000001';
@@ -49,6 +50,17 @@ export class FakeDiscord implements AgentDiscord {
   failSendAfter?: number;
   /** Thrown by the next sends (e.g. an attachment-too-large 502). */
   failSendWith?: ApiError;
+  /** Per-file limit of the server. */
+  uploadLimitBytes = 20 * 1024 * 1024;
+  /** Messages whose files total more than this are refused with 40005. */
+  refuseOver?: number;
+  /** The next sends post nothing and answer nothing (dropped connection). */
+  loseSends = 0;
+  /** The next sends post their message, but the answer is lost (timeout). */
+  loseAnswers = 0;
+  /** Discord forgot the nonces (they last a few minutes). */
+  forgetNonces = false;
+  private nonces = new Map<string, { id: string; url: string }>();
   /** Files of every message (Felicity uploads and fake user attachments). */
   files = new Map<
     string,
@@ -123,6 +135,9 @@ export class FakeDiscord implements AgentDiscord {
   guilds() {
     return this.guildList;
   }
+  uploadLimit() {
+    return this.uploadLimitBytes;
+  }
   guild(guildId: string) {
     const guild = this.guildList.find((entry) => entry.id === guildId);
     if (!guild) throw notFound('Guild not found');
@@ -176,23 +191,45 @@ export class FakeDiscord implements AgentDiscord {
     )
       throw new ApiError(502, 'discord_error', 'Discord failed');
     this.calls.push({ op: 'send', channelId, args: [content, options] });
+    const repeated = options.nonce && this.nonces.get(options.nonce);
+    if (repeated) return repeated;
+    const files = options.files ?? [];
+    const bytes = files.reduce((sum, file) => sum + file.size, 0);
+    if (this.refuseOver !== undefined && bytes > this.refuseOver)
+      throw new UploadTooLargeError('request', 413, '40005');
+    if (this.loseSends > 0) {
+      this.loseSends -= 1;
+      throw new Error('This operation was aborted');
+    }
     const id = this.id();
     const guildId = channel.guildId;
-    if (options.files?.length)
-      this.files.set(
-        id,
-        options.files.map((file) => ({
-          filename: file.name,
-          contentType: file.contentType,
-          size: file.data.length,
-          sha256: createHash('sha256').update(file.data).digest('hex'),
-        })),
-      );
+    const stored: {
+      filename: string;
+      contentType: string;
+      size: number;
+      sha256: string;
+    }[] = [];
+    for (const file of files) {
+      const hash = createHash('sha256');
+      let size = 0;
+      for await (const chunk of createReadStream(file.path)) {
+        hash.update(chunk as Buffer);
+        size += (chunk as Buffer).length;
+      }
+      stored.push({
+        filename: file.name,
+        contentType: file.contentType,
+        size,
+        sha256: hash.digest('hex'),
+      });
+    }
+    if (stored.length) this.files.set(id, stored);
+    const sent = { id, url: `${channelUrl(guildId, channelId)}/${id}` };
     this.messageStore.set(id, {
       id,
       channelId,
       guildId,
-      url: `${channelUrl(guildId, channelId)}/${id}`,
+      url: sent.url,
       author: {
         id: BOT,
         username: 'Felicity',
@@ -200,17 +237,29 @@ export class FakeDiscord implements AgentDiscord {
         bot: true,
       },
       fromFelicity: true,
-      timestamp: new Date(0).toISOString(),
+      timestamp: new Date().toISOString(),
       editedTimestamp: null,
       content,
-      attachments: [],
+      attachments: stored.map((file, index) => ({
+        id: String(index),
+        filename: file.filename,
+        url: `https://cdn.discordapp.com/attachments/${id}/${index}`,
+        contentType: file.contentType,
+        size: file.size,
+      })),
       embeds: [],
       replyTo: options.replyTo
         ? { messageId: options.replyTo, channelId }
         : null,
       reactions: [],
     });
-    return { id, url: `${channelUrl(guildId, channelId)}/${id}` };
+    if (options.nonce && !this.forgetNonces)
+      this.nonces.set(options.nonce, sent);
+    if (this.loseAnswers > 0) {
+      this.loseAnswers -= 1;
+      throw new Error('This operation was aborted');
+    }
+    return sent;
   }
   async edit(channelId: string, messageId: string, content: string) {
     const message = await this.message(channelId, messageId);

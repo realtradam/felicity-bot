@@ -308,6 +308,19 @@ export async function startHarness(
           reply: replies[0] ?? '',
         });
       }
+      // How the fake Discord treats uploads (limits, refusals, lost answers).
+      case '/harness/discord': {
+        if (typeof body.uploadLimitBytes === 'number')
+          discord.uploadLimitBytes = body.uploadLimitBytes;
+        if (typeof body.refuseOver === 'number')
+          discord.refuseOver = body.refuseOver;
+        if (body.refuseOver === null) delete discord.refuseOver;
+        if (typeof body.loseSends === 'number')
+          discord.loseSends = body.loseSends;
+        if (typeof body.loseAnswers === 'number')
+          discord.loseAnswers = body.loseAnswers;
+        return json(response, 200, { ok: true });
+      }
       case '/harness/message': {
         const channelId = channelIdOf(body);
         const content = typeof body.content === 'string' ? body.content : '';

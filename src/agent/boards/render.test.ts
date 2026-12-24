@@ -92,4 +92,21 @@ describe('IMG-A rendering', () => {
       }),
     ).toBe('**Agent**');
   });
+
+  it('shows only files as only files and words over-limit files itself', () => {
+    const files = [{ index: 0, name: 'a.mp4', mime: 'video/mp4', size: 3 }];
+    expect(renderPost({ ...base, text: '', files })).toBe('');
+    expect(renderPost({ ...base, kind: 'silent', text: '', files })).toBe('');
+    const warning =
+      "⚠ clip.mp4 (35 MB) is larger than Discord's upload limit (20 MB), so it isn't shown here.";
+    expect(renderPost({ ...base, text: '', files, fileNotes: [warning] })).toBe(
+      warning,
+    );
+    expect(renderPost({ ...base, text: '', fileNotes: [warning] })).toBe(
+      `**Implementor #2**\n${warning}`,
+    );
+    expect(renderPost({ ...base, files, skipped: 1, text: '' })).toContain(
+      '1 earlier board post was not mirrored',
+    );
+  });
 });

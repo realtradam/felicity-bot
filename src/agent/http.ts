@@ -1,4 +1,4 @@
-import type { IncomingHttpHeaders } from 'node:http';
+import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import type { z } from 'zod';
 
 export class ApiError extends Error {
@@ -23,8 +23,8 @@ export interface ApiRequest {
   signal: AbortSignal;
   /** Request headers (only set by the server; tests may omit them). */
   headers?: IncomingHttpHeaders;
-  /** The raw body of routes registered with `rawBodyLimit`. */
-  rawBody?: Buffer;
+  /** The unread body of routes registered with `streamBody`. */
+  stream?: IncomingMessage;
 }
 
 export interface ApiResponse {
@@ -36,8 +36,8 @@ export interface ApiResponse {
 }
 
 export interface RouteOptions {
-  /** Read the body as raw bytes up to this many bytes instead of JSON (64 KiB). */
-  rawBodyLimit?: number;
+  /** Hand the unread body to the handler (board file staging) instead of parsing JSON. */
+  streamBody?: boolean;
 }
 
 export type Handler = (request: ApiRequest) => Promise<ApiResponse>;

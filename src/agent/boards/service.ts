@@ -1,28 +1,31 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import type { Readable } from 'node:stream';
 import type {
   AgentDiscord,
   ChannelInfo,
+  MessageInfo,
   OutgoingFile,
   SentMessage,
   ChannelProbe,
 } from '../discord.js';
-import { channelUrl } from '../discord.js';
+import { UploadTooLargeError, channelUrl } from '../discord.js';
 import { ApiError, notFound } from '../http.js';
 import type { Pacer } from '../pacer.js';
 import { splitMessage } from '../split.js';
 import { MAX_ATTACH_COUNT } from './commands.js';
 import {
   DISCORD_CDN_ORIGINS,
-  DISCORD_MESSAGE_BYTES,
+  DISCORD_REQUEST_BYTES,
   DISCORD_MESSAGE_FILES,
   MAX_FILES_PER_POST,
   MAX_IMAGE_BYTES,
+  MAX_STAGED_BYTES,
   downloadImage,
   imageType,
 } from './files.js';
 import type { BoardFiles, StoreError } from './files.js';
 import { parseBoardRef, qualifiedRef } from './refs.js';
-import { renderPost } from './render.js';
+import { fileWarning, renderPost } from './render.js';
 import type { MirrorPost } from './render.js';
 import type {
   BoardAuthor,
@@ -48,6 +51,11 @@ export const NOTICE_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const REJECT_NOTICE_MS = 10 * 60 * 1000;
 export const MAX_DIRECTORY_BOARDS = 2000;
 export const STAGED_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** How long a message size Discord refused in a server is not tried there again. */
+export const REFUSAL_MEMORY_MS = 24 * 60 * 60 * 1000;
+/** An upload without any answer from Discord is given up after this many tries and time. */
+export const MAX_UNKNOWN_SENDS = 3;
+export const UNKNOWN_SENDS_MS = 10 * 60 * 1000;
 /** Inbound files never claimed by an event (crash mid-forward) are dropped after this. */
 export const UNCLAIMED_FILE_MS = 60 * 60 * 1000;
 
@@ -143,7 +151,10 @@ export interface BoardServiceOptions {
   store: BoardStore;
   discord: AgentDiscord;
   pacer: Pacer;
-  logger: { warn: (details: object, message: string) => void };
+  logger: {
+    warn: (details: object, message: string) => void;
+    info?: (details: object, message: string) => void;
+  };
   /** IMG-A image storage; without it no attachment is stored (`download_failed`). */
   files?: BoardFiles;
   /** Download implementation (tests, harness). */
@@ -768,15 +779,17 @@ export class BoardService {
     }
   }
 
-  /** IMG-A: stage one image for post `seq` (raw PUT). */
+  /** IMG-A: stage one image or video for post `seq`, streamed from a raw PUT. */
   async stageFile(
     linkId: string,
     seq: number,
     index: number,
-    input: { mime: string; name: string; data: Buffer },
+    input: { mime: string; name: string; size: number; stream: Readable },
   ): Promise<
     { replayed: true } | { index: number; size: number; sha256: string }
   > {
+    // A repeated PUT while the same post is being sent must not replace files in use.
+    await this.postChains.get(`post:${linkId}`)?.catch(() => {});
     const link = this.store.link(linkId);
     if (!link) throw notFound('Link not found');
     if (link.status !== 'active')
@@ -786,13 +799,36 @@ export class BoardService {
     if (seq <= link.lastSeq) return { replayed: true };
     if (!this.files)
       throw new ApiError(507, 'storage_full', 'Board file storage is off');
-    if (!input.data.length)
-      throw new ApiError(400, 'invalid_request', 'Empty image');
+    if (!input.size) throw new ApiError(400, 'invalid_request', 'Empty file');
+    // Refused from Content-Length, before the body is read; Minah names the limit.
+    const limitBytes = Math.min(
+      this.discord.uploadLimit(link.guildId),
+      MAX_STAGED_BYTES,
+    );
+    if (input.size > limitBytes)
+      throw new ApiError(
+        413,
+        'payload_too_large',
+        `File over ${limitBytes / 1024 / 1024} MiB, Discord's upload limit in this server`,
+        { limitBytes },
+      );
     const path = `out/${linkId}/${seq}/${index}`;
     const previous = this.store.file(path);
-    if (!this.files.hasRoom(input.data.length, previous?.size ?? 0))
+    if (!this.files.hasRoom(input.size, previous?.size ?? 0))
       throw new ApiError(507, 'storage_full', 'Board file storage is full');
-    await this.files.write(path, input.data);
+    let digest: string;
+    try {
+      digest = await this.files.receive(path, input.stream, input.size);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOSPC' || code === 'EDQUOT')
+        throw new ApiError(
+          507,
+          'storage_full',
+          'No disk space for board files',
+        );
+      throw error;
+    }
     this.store.putFile({
       path,
       direction: 'out',
@@ -802,14 +838,10 @@ export class BoardService {
       fileKey: String(index),
       name: input.name,
       mime: input.mime,
-      size: input.data.length,
+      size: input.size,
       createdAt: this.now(),
     });
-    return {
-      index,
-      size: input.data.length,
-      sha256: createHash('sha256').update(input.data).digest('hex'),
-    };
+    return { index, size: input.size, sha256: digest };
   }
 
   // ---- A4.1: clients and directory ---------------------------------------
@@ -951,23 +983,16 @@ export class BoardService {
           replayed: true,
         };
       const files = await this.stagedForPost(current, post);
-      const rendered = renderPost(post);
-      const groups = planMessages(
-        rendered ? splitMessage(rendered) : [],
-        files,
-      );
+      const chunks = splitMessage(renderPost(post));
+      const groups = this.planPost(current.guildId, chunks, files);
+      const seen = new Map<string, number>();
       const messages: { id: string; url: string }[] = [];
       try {
         await this.discord.assertCan(current.channelId, 'send');
         this.pacer.assertCapacity(current.channelId, groups.length);
         for (const group of groups)
           messages.push(
-            await this.pacer.run(current.channelId, () =>
-              this.discord.send(current.channelId, group.content, {
-                suppressEmbeds: false,
-                ...(group.files.length ? { files: group.files } : {}),
-              }),
-            ),
+            ...(await this.deliver(current, post.seq, group, seen)),
           );
       } catch (error) {
         if (
@@ -984,6 +1009,176 @@ export class BoardService {
         );
       return { messages, replayed: false };
     });
+  }
+
+  /**
+   * All files of a post go into one message. Discord documents 25 MiB per request, but
+   * only a refusal counts: after one, totals from that size on are split for a day.
+   */
+  private planPost(
+    guildId: string,
+    chunks: string[],
+    files: OutgoingFile[],
+  ): MessageGroup[] {
+    const refused = this.store.refusedBytes(
+      guildId,
+      this.now() - REFUSAL_MEMORY_MS,
+    );
+    return planMessages(
+      chunks,
+      files,
+      refused !== undefined && totalBytes(files) >= refused
+        ? splitBudget(refused)
+        : Infinity,
+    );
+  }
+
+  /**
+   * Send one message of a post, exactly once. The nonce is derived from the content, so a
+   * repeat after a crash or an unknown outcome is recognised: by the stored message id, by
+   * the message found in the channel, or by Discord itself (`enforce_nonce`). A message
+   * Discord refuses for its size is split; a file it refuses alone becomes a warning line.
+   */
+  private async deliver(
+    link: BoardLinkRecord,
+    seq: number,
+    group: MessageGroup,
+    seen: Map<string, number>,
+  ): Promise<SentMessage[]> {
+    const nonce = messageNonce(link.linkId, seq, group, seen);
+    const bytes = totalBytes(group.files);
+    const known = this.store.send(nonce);
+    if (known?.messageId)
+      return [{ id: known.messageId, url: known.url ?? '' }];
+    if (known) {
+      const found = await this.findSent(link, group, known.startedAt);
+      if (found) {
+        this.store.finishSend(nonce, found);
+        return [found];
+      }
+      if (
+        group.files.length &&
+        known.tries >= MAX_UNKNOWN_SENDS &&
+        this.now() - known.startedAt >= UNKNOWN_SENDS_MS
+      ) {
+        this.logger.warn(
+          { linkId: link.linkId, seq, files: group.files.length, bytes },
+          'Discord upload kept failing; sending the files separately or as notes',
+        );
+        return this.deliverParts(link, seq, group, 'failed', seen);
+      }
+    }
+    this.store.beginSend(nonce, link.linkId, seq, this.now());
+    const started = Date.now();
+    const report = (answer: Record<string, unknown>) => ({
+      linkId: link.linkId,
+      seq,
+      files: group.files.length,
+      bytes,
+      durationMs: Date.now() - started,
+      ...answer,
+    });
+    try {
+      const sent = await this.pacer.run(link.channelId, () =>
+        this.discord.send(link.channelId, group.content, {
+          suppressEmbeds: false,
+          nonce,
+          ...(group.files.length ? { files: group.files } : {}),
+        }),
+      );
+      this.store.finishSend(nonce, sent);
+      if (group.files.length)
+        this.logger.info?.(report({}), 'Discord accepted a board upload');
+      return [sent];
+    } catch (error) {
+      if (error instanceof UploadTooLargeError && group.files.length) {
+        this.store.forgetSend(nonce);
+        this.logger.warn(
+          report({
+            scope: error.scope,
+            status: error.discordStatus,
+            code: error.discordCode,
+          }),
+          'Discord refused a board upload as too large',
+        );
+        if (error.scope === 'request' && group.files.length > 1)
+          this.store.setRefusedBytes(link.guildId, bytes, this.now());
+        return this.deliverParts(link, seq, group, error.scope, seen);
+      }
+      if (error instanceof ApiError) {
+        // A definite answer: nothing was posted.
+        this.store.forgetSend(nonce);
+        throw error;
+      }
+      this.logger.warn(
+        report({
+          errorType: error instanceof Error ? error.name : 'UnknownError',
+        }),
+        'Unknown outcome of a board message',
+      );
+      throw new ApiError(
+        502,
+        'discord_error',
+        'No answer from Discord; the post is checked and repeated',
+      );
+    }
+  }
+
+  /** The files of `group` in smaller messages, or as warning lines when that can't help. */
+  private async deliverParts(
+    link: BoardLinkRecord,
+    seq: number,
+    group: MessageGroup,
+    why: 'file' | 'request' | 'failed',
+    seen: Map<string, number>,
+  ): Promise<SentMessage[]> {
+    const bytes = totalBytes(group.files);
+    let parts: MessageGroup[];
+    if (
+      group.files.length === 1 ||
+      (why === 'failed' && bytes <= DISCORD_REQUEST_BYTES)
+    ) {
+      const lines = group.files.map((file) =>
+        fileWarning(file, why === 'failed'),
+      );
+      parts = splitMessage(
+        [...(group.content ? [group.content] : []), ...lines].join('\n'),
+      ).map((content) => ({ content, files: [] }));
+    } else
+      parts = planMessages(
+        [group.content],
+        group.files,
+        why === 'file' ? 0 : splitBudget(bytes),
+      );
+    const sent: SentMessage[] = [];
+    for (const part of parts)
+      sent.push(...(await this.deliver(link, seq, part, seen)));
+    return sent;
+  }
+
+  /** The message of an earlier attempt whose outcome was never learned. */
+  private async findSent(
+    link: BoardLinkRecord,
+    group: MessageGroup,
+    startedAt: number,
+  ): Promise<SentMessage | undefined> {
+    const sizes = group.files.map((file) => file.size).join();
+    let recent: MessageInfo[];
+    try {
+      recent = await this.discord.messages(link.channelId, { limit: 50 });
+    } catch {
+      // The nonce still protects a repeat within a few minutes.
+      return undefined;
+    }
+    const match = recent.find(
+      (message) =>
+        message.fromFelicity &&
+        Date.parse(message.timestamp) >= startedAt - 60_000 &&
+        message.content.trim() === group.content.trim() &&
+        message.attachments.map((file) => file.size).join() === sizes &&
+        this.store.seqForMessage(message.id, link.linkId) === null,
+    );
+    return match && { id: match.id, url: match.url };
   }
 
   /**
@@ -1044,17 +1239,12 @@ export class BoardService {
           'invalid_request',
           `file ${file.index} is not staged`,
         );
-      let data: Buffer;
-      try {
-        data = await this.files.read(row.path);
-      } catch {
-        throw new ApiError(
-          400,
-          'invalid_request',
-          `file ${file.index} is not staged`,
-        );
-      }
-      files.push({ name: file.name, data, contentType: row.mime });
+      files.push({
+        name: file.name,
+        path: this.files.fullPath(row.path),
+        size: row.size,
+        contentType: row.mime,
+      });
     }
     return files;
   }
@@ -1293,6 +1483,7 @@ export class BoardService {
     this.store.deleteOldPosts(now - POST_RETENTION_MS);
     this.store.deleteClosedLinks(now - LINK_RETENTION_MS);
     this.store.deleteNotices(now - NOTICE_RETENTION_MS);
+    this.store.deleteOldSends(now - EVENT_RETENTION_MS);
     await this.pruneFiles(now, false);
   }
 
@@ -1347,17 +1538,24 @@ export class BoardService {
   }
 }
 
+export interface MessageGroup {
+  content: string;
+  files: OutgoingFile[];
+}
+
 /**
  * IMG-A: text chunks as split; the files ride on the last chunk while its budget allows
- * (≤ 10 files, ≤ 10 MiB), the rest go into extra file-only messages, greedy in order.
+ * (≤ 10 files, ≤ `budget` bytes), the rest go into extra file-only messages, greedy in
+ * order. A file larger than the budget goes alone.
  */
 export function planMessages(
   chunks: string[],
   files: OutgoingFile[],
-): { content: string; files: OutgoingFile[] }[] {
-  const groups = chunks.map((content) => ({
+  budget = Infinity,
+): MessageGroup[] {
+  const groups: MessageGroup[] = chunks.map((content) => ({
     content,
-    files: [] as OutgoingFile[],
+    files: [],
   }));
   if (!groups.length) groups.push({ content: '', files: [] });
   let current = groups[groups.length - 1]!;
@@ -1365,16 +1563,49 @@ export function planMessages(
   for (const file of files) {
     if (
       current.files.length >= DISCORD_MESSAGE_FILES ||
-      bytes + file.data.length > DISCORD_MESSAGE_BYTES
+      (current.files.length > 0 && bytes + file.size > budget)
     ) {
       current = { content: '', files: [] };
       groups.push(current);
       bytes = 0;
     }
     current.files.push(file);
-    bytes += file.data.length;
+    bytes += file.size;
   }
   return groups;
+}
+
+function totalBytes(files: OutgoingFile[]): number {
+  return files.reduce((sum, file) => sum + file.size, 0);
+}
+
+/** Largest message to try after Discord refused one of `refused` bytes. */
+function splitBudget(refused: number): number {
+  return Math.min(DISCORD_REQUEST_BYTES, refused - 1);
+}
+
+/**
+ * At most 25 characters; equal for the same message of the same post, however the post is
+ * split. `seen` tells identical messages within one post apart.
+ */
+function messageNonce(
+  linkId: string,
+  seq: number,
+  group: MessageGroup,
+  seen: Map<string, number>,
+): string {
+  const key = JSON.stringify([
+    linkId,
+    seq,
+    group.content,
+    group.files.map((file) => [file.path, file.name, file.size]),
+  ]);
+  const nth = seen.get(key) ?? 0;
+  seen.set(key, nth + 1);
+  return createHash('sha256')
+    .update(`${nth}:${key}`)
+    .digest('base64url')
+    .slice(0, 24);
 }
 
 function messageUrl(link: BoardLinkRecord, messageId: string): string {

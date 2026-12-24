@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ApiError, Router, intQuery, invalid, parse } from '../http.js';
-import { MAX_FILES_PER_POST, MAX_IMAGE_BYTES, imageType } from './files.js';
+import { MAX_FILES_PER_POST, MAX_STAGED_BYTES, stagedType } from './files.js';
 import type { ApiRequest, Handler, RouteOptions } from '../http.js';
 import { BOARD_ID, CLIENT_ID, TEAM_ID } from './refs.js';
 import type { BoardService } from './service.js';
@@ -92,7 +92,7 @@ export const postSchema = z
               .max(MAX_FILES_PER_POST - 1),
             name: z.string().min(1).max(200),
             mime: z.string().min(1).max(100),
-            size: z.number().int().positive().max(MAX_IMAGE_BYTES),
+            size: z.number().int().positive().max(MAX_STAGED_BYTES),
           })
           .strict(),
       )
@@ -269,7 +269,8 @@ export function createBoardRoutes(deps: BoardRouteDependencies): Router {
     return { status: result.replayed ? 200 : 201, body: result };
   });
 
-  // IMG-A: stage one image for a post (raw body, 8 MiB).
+  // IMG-A: stage one image or video for a post (raw body, streamed to disk; the limit is
+  // what Discord takes in the server of the link).
   route(
     'PUT',
     '/v1/boards/links/:linkId/posts/:seq/files/:index',
@@ -281,19 +282,27 @@ export function createBoardRoutes(deps: BoardRouteDependencies): Router {
       const indexRaw = request.params.index ?? '';
       if (!/^\d$/.test(indexRaw)) throw invalid('index must be 0-9');
       const header = request.headers?.['content-type'];
-      const mime = imageType(Array.isArray(header) ? header[0] : header);
+      const mime = stagedType(Array.isArray(header) ? header[0] : header);
       if (!mime)
-        throw new ApiError(400, 'invalid_request', 'unsupported image type');
+        throw new ApiError(400, 'invalid_request', 'unsupported file type');
       const name = filenameHeader(request);
+      const length = request.headers?.['content-length'];
+      const stream = request.stream;
+      if (!stream || !length || !/^\d{1,15}$/.test(length))
+        throw new ApiError(
+          411,
+          'invalid_request',
+          'Content-Length is required',
+        );
       const result = await boards.stageFile(
         linkId,
         Number(seqRaw),
         Number(indexRaw),
-        { mime, name, data: request.rawBody ?? Buffer.alloc(0) },
+        { mime, name, size: Number(length), stream },
       );
       return { status: 'replayed' in result ? 200 : 201, body: result };
     },
-    { rawBodyLimit: MAX_IMAGE_BYTES },
+    { streamBody: true },
   );
 
   // ---- A4.3 event feed ----------------------------------------------------

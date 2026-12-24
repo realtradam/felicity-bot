@@ -225,6 +225,11 @@ export class AgentStore {
         name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS board_files_event ON board_files(event_cursor);
       CREATE INDEX IF NOT EXISTS board_files_post ON board_files(link_id, seq);
+      CREATE TABLE IF NOT EXISTS board_sends (
+        nonce TEXT PRIMARY KEY, link_id TEXT NOT NULL, seq INTEGER NOT NULL, tries INTEGER NOT NULL,
+        started_at INTEGER NOT NULL, message_id TEXT, url TEXT);
+      CREATE TABLE IF NOT EXISTS board_refusals (
+        guild_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, at INTEGER NOT NULL);
     `);
   }
 

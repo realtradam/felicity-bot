@@ -1252,10 +1252,13 @@ describe('IMG-A staged images and posts with files', () => {
     expect(
       (await stage(linkId, 1, 1, Buffer.from('<svg/>'), 'image/svg+xml')).body
         .error.message,
-    ).toBe('unsupported image type');
-    const big = await stage(linkId, 1, 2, Buffer.alloc(8 * MIB + 1));
+    ).toBe('unsupported file type');
+    const big = await stage(linkId, 1, 2, Buffer.alloc(20 * MIB + 1));
     expect(big.status).toBe(413);
-    expect((await stage(linkId, 1, 2, Buffer.alloc(8 * MIB))).status).toBe(201);
+    expect(big.body.limitBytes).toBe(20 * MIB);
+    expect((await stage(linkId, 1, 2, Buffer.alloc(20 * MIB))).status).toBe(
+      201,
+    );
     // Over 64 KiB is fine here but nowhere else.
     expect(
       (
@@ -1284,7 +1287,7 @@ describe('IMG-A staged images and posts with files', () => {
     expect((await stage(small, 2, 0, Buffer.from('1'))).status).toBe(409);
   });
 
-  it('uploads files greedily, deletes the staging dir and validates references', async () => {
+  it('uploads all files in one message, deletes the staging dir and validates references', async () => {
     const linkId = await attached();
     const four = Buffer.alloc(4 * MIB, 1);
     for (const index of [0, 1, 2]) await stage(linkId, 1, index, four);
@@ -1318,18 +1321,12 @@ describe('IMG-A staged images and posts with files', () => {
       post(1, { text: '', files, fileNotes: ['report.pdf (2.1 MB)'] }),
     );
     expect(sent.status).toBe(201);
-    expect(sent.body.messages).toHaveLength(2);
-    const calls = h.discord.ops('send').slice(-2);
-    expect(calls[0]!.args[0]).toBe(
-      '**Implementor #2**\n-# 📎 report.pdf (2.1 MB) (not uploaded)',
-    );
-    expect(calls[1]!.args[0]).toBe('');
+    expect(sent.body.messages).toHaveLength(1);
+    const calls = h.discord.ops('send').slice(-1);
+    expect(calls[0]!.args[0]).toBe('-# 📎 report.pdf (2.1 MB) (not uploaded)');
     expect(
       h.discord.files.get(sent.body.messages[0].id)!.map((f) => f.filename),
-    ).toEqual(['p0.png', 'p1.png']);
-    expect(
-      h.discord.files.get(sent.body.messages[1].id)!.map((f) => f.filename),
-    ).toEqual(['p2.png']);
+    ).toEqual(['p0.png', 'p1.png', 'p2.png']);
     expect(h.boardStore.stagedFiles(linkId, 1)).toEqual([]);
     expect(readdirSync(join(h.dir, 'board-files'))).toEqual([]);
   });
@@ -1411,33 +1408,204 @@ describe('IMG-A staged images and posts with files', () => {
     expect(h.boardStore.allFiles()).toEqual([]);
   });
 
-  it('plans messages within 10 files / 10 MiB', () => {
+  it('plans messages within 10 files and a byte budget', () => {
     const file = (size: number) => ({
       name: 'f',
-      data: Buffer.alloc(size),
+      path: '/f',
+      size,
       contentType: 'image/png',
     });
-    expect(
-      planMessages(
-        ['a', 'b'],
-        [file(4 * MIB), file(4 * MIB), file(4 * MIB)],
-      ).map((g) => [g.content, g.files.length]),
-    ).toEqual([
+    const plan = (chunks: string[], sizes: number[], budget?: number) =>
+      planMessages(chunks, sizes.map(file), budget).map((g) => [
+        g.content,
+        g.files.length,
+      ]);
+    expect(plan(['a', 'b'], [18 * MIB, 18 * MIB, 18 * MIB])).toEqual([
       ['a', 0],
-      ['b', 2],
+      ['b', 3],
+    ]);
+    expect(plan(['a'], [4 * MIB, 4 * MIB, 4 * MIB], 10 * MIB)).toEqual([
+      ['a', 2],
       ['', 1],
     ]);
+    expect(plan(['a'], [40 * MIB, 3 * MIB, 30 * MIB], 25 * MIB)).toEqual([
+      ['a', 1],
+      ['', 1],
+      ['', 1],
+    ]);
+    expect(plan(['a'], Array<number>(10).fill(1))).toEqual([['a', 10]]);
+  });
+});
+
+describe('board videos', () => {
+  const upload = async (
+    linkId: string,
+    seq: number,
+    sizes: number[],
+    extra: Record<string, unknown> = {},
+  ) => {
+    const files = [];
+    for (const [index, size] of sizes.entries()) {
+      const name = `part${index + 1}.mp4`;
+      const staged = await api(
+        'PUT',
+        `/v1/boards/links/${linkId}/posts/${seq}/files/${index}`,
+        Buffer.alloc(size, index + 1),
+        BOARDS,
+        { 'content-type': 'video/mp4', 'x-filename': name },
+      );
+      expect(staged.status).toBe(201);
+      files.push({ index, name, mime: 'video/mp4', size });
+    }
+    return post(seq, { text: '', files, ...extra });
+  };
+  const send = (linkId: string, body: unknown) =>
+    api('POST', `/v1/boards/links/${linkId}/posts`, body);
+  /** Felicity's messages with files or text, without the attach replies. */
+  const shown = () =>
+    [...h.discord.messageStore.values()]
+      .filter((message) => message.fromFelicity && !message.replyTo)
+      .map((message) => [
+        message.content,
+        message.attachments.map((file) => file.filename),
+      ]);
+
+  it('shows a post of only videos as one message without any text', async () => {
+    const linkId = await attached();
+    const before = shown().length;
+    const sent = await send(linkId, await upload(linkId, 1, [900, 901, 902]));
+    expect(sent.status).toBe(201);
+    expect(shown().slice(before)).toEqual([
+      ['', ['part1.mp4', 'part2.mp4', 'part3.mp4']],
+    ]);
+  });
+
+  it('takes the limit of the server and refuses a larger file by its headers', async () => {
+    const linkId = await attached();
+    const stage = (size: number, mime = 'video/webm') =>
+      api(
+        'PUT',
+        `/v1/boards/links/${linkId}/posts/1/files/0`,
+        Buffer.alloc(size),
+        BOARDS,
+        { 'content-type': mime, 'x-filename': 'v' },
+      );
+    h.discord.uploadLimitBytes = 1000;
+    const refused = await stage(1001);
+    expect([refused.status, refused.body.limitBytes]).toEqual([413, 1000]);
+    expect(refused.body.error.code).toBe('payload_too_large');
+    expect((await stage(1000, 'video/quicktime')).status).toBe(201);
+    h.discord.uploadLimitBytes = 50 * MIB;
+    expect((await stage(21 * MIB)).status).toBe(201);
+    expect((await stage(5, 'video/x-matroska')).status).toBe(400);
+    expect(readdirSync(join(h.dir, 'board-files/out', linkId, '1'))).toEqual([
+      '0',
+    ]);
+  });
+
+  it('splits only after a refusal and remembers it for a day', async () => {
+    const linkId = await attached();
+    const before = shown().length;
+    h.discord.refuseOver = 25 * MIB;
+    const sizes = [10 * MIB, 10 * MIB, 10 * MIB];
+    const sends = () => h.discord.ops('send').length;
+    let calls = sends();
+    const sent = await send(linkId, await upload(linkId, 1, sizes));
+    expect(sent.status).toBe(201);
+    expect(sent.body.messages).toHaveLength(2);
+    expect(sends() - calls).toBe(3); // refused, then two parts
+    expect(shown().slice(before)).toEqual([
+      ['', ['part1.mp4', 'part2.mp4']],
+      ['', ['part3.mp4']],
+    ]);
+    calls = sends();
+    await send(linkId, await upload(linkId, 2, sizes, { text: 'again' }));
+    expect(sends() - calls).toBe(2); // known: split at once
+    delete h.discord.refuseOver;
+    calls = sends();
+    await send(linkId, await upload(linkId, 3, [10 * MIB, 10 * MIB]));
+    expect(sends() - calls).toBe(1); // smaller totals are not affected
+    h.clock.now += 25 * 60 * 60 * 1000;
+    calls = sends();
+    await send(linkId, await upload(linkId, 4, sizes));
+    expect(sends() - calls).toBe(1);
+  });
+
+  it('replaces a file Discord refuses alone with a warning, not with silence', async () => {
+    const linkId = await attached();
+    const before = shown().length;
+    h.discord.refuseOver = 1500;
+    const sent = await send(
+      linkId,
+      await upload(linkId, 1, [1000, 2000, 1000], { text: 'three' }),
+    );
+    expect(sent.status).toBe(201);
+    expect(shown().slice(before)).toEqual([
+      ['**Implementor #2**\nthree', ['part1.mp4']],
+      [
+        "⚠ part2.mp4 (0.1 MB) is larger than Discord accepts, so it isn't shown here.",
+        [],
+      ],
+      ['', ['part3.mp4']],
+    ]);
+  });
+
+  it('never posts twice when the answer of Discord is lost', async () => {
+    const linkId = await attached();
+    const before = shown().length;
+    for (const forgetNonces of [false, true]) {
+      h.discord.forgetNonces = forgetNonces;
+      const seq = forgetNonces ? 2 : 1;
+      h.discord.loseAnswers = 1;
+      const first = await send(linkId, await upload(linkId, seq, [5, 6]));
+      expect(first.status).toBe(502);
+      const again = await send(linkId, await upload(linkId, seq, [5, 6]));
+      expect(again.status).toBe(201);
+      expect(shown().slice(before)).toHaveLength(seq);
+      expect(again.body.messages[0].id).toBe(
+        [...h.discord.messageStore.keys()].at(-1),
+      );
+    }
+    // Nothing was posted: the repeat does it.
+    h.discord.loseSends = 1;
+    const body = await upload(linkId, 3, [7]);
+    expect((await send(linkId, body)).status).toBe(502);
+    expect((await send(linkId, body)).status).toBe(201);
+    expect(shown().slice(before)).toHaveLength(3);
+  });
+
+  it('does not repeat the messages sent before a failure in the middle', async () => {
+    const linkId = await attached();
+    const before = shown().length;
+    const text = 'x'.repeat(4500); // equal chunks in one post
+    h.discord.failSendAfter = h.discord.ops('send').length + 2;
+    expect((await send(linkId, post(1, { text }))).status).toBe(502);
+    delete h.discord.failSendAfter;
+    expect((await send(linkId, post(1, { text }))).status).toBe(201);
+    const all = shown().slice(before);
+    expect(all).toHaveLength(3);
     expect(
-      planMessages(
-        ['a'],
-        Array.from({ length: 10 }, () => file(1)),
-      ).map((g) => g.files.length),
-    ).toEqual([10]);
-    expect(
-      planMessages(['a'], [file(8 * MIB), file(3 * MIB)]).map(
-        (g) => g.files.length,
-      ),
-    ).toEqual([1, 1]);
+      all.map(([content]) => (content as string).replace(/[^x]/g, '')).join(''),
+    ).toBe(text);
+  });
+
+  it('gives up on an upload that never gets an answer, but not on the post', async () => {
+    const linkId = await attached();
+    const before = shown().length;
+    const body = await upload(linkId, 1, [8, 9], { text: 'clips' });
+    h.discord.loseSends = 4;
+    for (let i = 0; i < 4; i += 1)
+      expect((await send(linkId, body)).status).toBe(502);
+    h.clock.now += 11 * 60 * 1000;
+    expect((await send(linkId, body)).status).toBe(201);
+    expect(shown().slice(before)).toEqual([
+      [
+        '**Implementor #2**\nclips\n' +
+          "⚠ part1.mp4 (0.1 MB) couldn't be uploaded to Discord, so it isn't shown here.\n" +
+          "⚠ part2.mp4 (0.1 MB) couldn't be uploaded to Discord, so it isn't shown here.",
+        [],
+      ],
+    ]);
   });
 });
 

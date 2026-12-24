@@ -1,12 +1,17 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
 import {
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   rmdir,
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { BoardStore } from './store.js';
 
 /** IMG-D1: the only MIME types treated as images (SVG and everything else are files). */
@@ -16,11 +21,20 @@ export const IMAGE_TYPES = [
   'image/gif',
   'image/webp',
 ];
+/** Videos a board post may carry to Discord (never stored from Discord). */
+export const VIDEO_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
+/** Images downloaded from Discord for a board (inbound only). */
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+/** Upper bound of one staged file; the server's own Discord limit is checked too. */
+export const MAX_STAGED_BYTES = 100 * 1024 * 1024;
 export const MAX_FILES_PER_POST = 10;
-/** IMG-D4: per Discord message (non-boosted bot limit). */
+/** Files per Discord message. */
 export const DISCORD_MESSAGE_FILES = 10;
-export const DISCORD_MESSAGE_BYTES = 10 * 1024 * 1024;
+/**
+ * Discord documents 25 MiB per create-message request. Used only after Discord refused a
+ * larger message; 64 KiB are kept for the multipart envelope.
+ */
+export const DISCORD_REQUEST_BYTES = 25 * 1024 * 1024 - 64 * 1024;
 /** IMG-A: `SUM(size)` over `board_files` (inbound + staged). */
 export const STORAGE_CAP_BYTES = 2 * 1024 * 1024 * 1024;
 export const DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -37,6 +51,12 @@ export type StoreError =
 export function imageType(contentType: string | null | undefined) {
   const base = (contentType ?? '').split(';')[0]!.trim().toLowerCase();
   return IMAGE_TYPES.includes(base) ? base : undefined;
+}
+
+/** A type that may be staged for a post: IMG-D1's images plus the video types. */
+export function stagedType(contentType: string | null | undefined) {
+  const base = (contentType ?? '').split(';')[0]!.trim().toLowerCase();
+  return imageType(base) ?? (VIDEO_TYPES.includes(base) ? base : undefined);
 }
 
 export type DownloadResult =
@@ -88,7 +108,7 @@ export async function downloadImage(
 
 /**
  * The `DATA_DIR/board-files` tree: inbound images (`in/<eventUuid>/<attachmentId>`) and
- * staged outbound images (`out/<linkId>/<seq>/<index>`). Rows in `board_files` are the
+ * staged outbound images and videos (`out/<linkId>/<seq>/<index>`). Rows in `board_files` are the
  * index; every relative path is built from validated ids only.
  */
 export class BoardFiles {
@@ -111,6 +131,47 @@ export class BoardFiles {
 
   read(path: string): Promise<Buffer> {
     return readFile(join(this.root, path));
+  }
+
+  /** Absolute path, for uploads that stream from disk. */
+  fullPath(path: string): string {
+    return join(this.root, path);
+  }
+
+  /**
+   * Stream a request body to `path` without holding it in memory. It is written next to
+   * the target and renamed, so a broken upload never replaces an earlier one.
+   */
+  async receive(
+    path: string,
+    stream: Readable,
+    expected: number,
+  ): Promise<string> {
+    const full = join(this.root, path);
+    const part = `${full}.${randomUUID()}.part`;
+    const hash = createHash('sha256');
+    let size = 0;
+    await mkdir(dirname(full), { recursive: true });
+    try {
+      await pipeline(
+        stream,
+        async function* (source: AsyncIterable<Buffer>) {
+          for await (const chunk of source) {
+            size += chunk.length;
+            hash.update(chunk);
+            yield chunk;
+          }
+        },
+        createWriteStream(part),
+      );
+      if (size !== expected) throw new Error('incomplete upload');
+      await rename(part, full);
+    } catch (error) {
+      await rm(part, { force: true });
+      await this.removeEmptyParents(full);
+      throw error;
+    }
+    return hash.digest('hex');
   }
 
   /** Delete files and rows, then empty parent directories up to the root. */

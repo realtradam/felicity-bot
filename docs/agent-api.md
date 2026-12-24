@@ -60,7 +60,7 @@ Dispatch conversation. Felicity never calls Dispatch; the bridge always connects
 | 405    | `method_not_allowed`                                                                        | Known path, wrong method.                                                          |
 | 409    | `already_open`, `event_resolved`, `wrong_event_kind`, `chat_closed`, `idempotency_conflict` | See the endpoint.                                                                  |
 | 409    | `link_closed`, `link_active`, `link_inactive`                                               | Board link state (§8).                                                             |
-| 413    | `payload_too_large`                                                                         | Body over 64 KiB (8 MiB for board image staging, §8.6).                            |
+| 413    | `payload_too_large`                                                                         | Body over 64 KiB (board files: Discord's upload limit, §8.6).                      |
 | 507    | `storage_full`                                                                              | Board file storage (2 GiB) is full (§8.6).                                         |
 | 429    | `backlogged`                                                                                | The channel's pacing queue is full (> 100 pending). Has `Retry-After` (seconds).   |
 | 500    | `internal`                                                                                  | Unexpected failure (details only in Felicity's logs, never secrets).               |
@@ -675,12 +675,12 @@ Cursors come from one global sequence. Kinds:
 | `link.detached` | `{ reason, author?, link }`                                                    |
 | `board.message` | `{ author, content, attachments, replyToMessageId, replyToSeq, url, delayed }` |
 
-### 8.6 Images
+### 8.6 Images and videos
 
-Images are `image/png`, `image/jpeg`, `image/gif` and `image/webp`, up to 8 MiB each and at most
-10 per message or post.
+Images are `image/png`, `image/jpeg`, `image/gif` and `image/webp`; videos are `video/mp4`,
+`video/webm` and `video/quicktime`. At most 10 per message or post.
 
-**Discord → board**
+**Discord → board** (images only, up to 8 MiB each; videos stay links)
 
 - When the owner's message arrives, Felicity downloads its image attachments from Discord's CDN
   (30 s timeout, streamed, aborted past 8 MiB). The files are kept until the event is deleted
@@ -693,29 +693,52 @@ Images are `image/png`, `image/jpeg`, `image/gif` and `image/webp`, up to 8 MiB 
 
 **Board → Discord**
 
-1. Stage each image with `PUT /v1/boards/links/:linkId/posts/:seq/files/:index`:
-   - `index` 0–9, raw body ≤ 8 MiB
-   - headers `Content-Type: <image type>` and `X-Filename: <percent-encoded name, 1–200 characters>`
+1. Stage each file with `PUT /v1/boards/links/:linkId/posts/:seq/files/:index`:
+   - `index` 0–9, the raw file as body (streamed to disk), `Content-Length` required
+   - headers `Content-Type: <image or video type>` and
+     `X-Filename: <percent-encoded name, 1–200 characters>`
+
+   The size limit is Discord's per-file limit in the server of the link: 20 MiB, 50 MiB from
+   boost level 2, 100 MiB at level 3. A larger file is refused from its `Content-Length`, before
+   the body is read.
 
    Responses:
 
-   | Response                      | When                             |
-   | ----------------------------- | -------------------------------- |
-   | `201 { index, size, sha256 }` | staged                           |
-   | `200 { replayed: true }`      | `seq <= lastSeq`                 |
-   | `400`                         | unsupported type                 |
-   | `409 link_inactive`           | link not active                  |
-   | `413`                         | body over 8 MiB                  |
-   | `507 storage_full`            | the 2 GiB storage cap is reached |
+   | Response                      | When                                                            |
+   | ----------------------------- | --------------------------------------------------------------- |
+   | `201 { index, size, sha256 }` | staged                                                          |
+   | `200 { replayed: true }`      | `seq <= lastSeq`                                                |
+   | `400`                         | unsupported type                                                |
+   | `409 link_inactive`           | link not active                                                 |
+   | `411`                         | no `Content-Length`                                             |
+   | `413 payload_too_large`       | over the limit; the body also has `limitBytes` at the top level |
+   | `507 storage_full`            | the 2 GiB storage cap is reached or the disk is full            |
 
 2. Post with `files: [{ index, name, mime, size }]`. Each file must be staged with that exact
    size, else `400 file <index> is not staged`. Optional `fileNotes` (≤ 20 lines) render as
-   `-# 📎 <note> (not uploaded)`. When files or notes are present, `text` may be empty.
+   `-# 📎 <note> (not uploaded)`; a note starting with `⚠ ` is a complete sentence and shown as it
+   is. When files or notes are present, `text` may be empty.
 
-Files ride on the last text message while it has room (≤ 10 files, ≤ 10 MiB); the rest go into
-extra file-only messages. Staged files are deleted once the post is sent. If Discord rejects a
-file as too large, the post answers `502 discord_error` with
-"Discord rejected an attachment as too large".
+A manual post with files and without text is shown as only the files: no author line.
+
+All files go into one message, on the last text chunk. Discord documents 20 MiB per file but also
+25 MiB per request; the total is therefore tried first:
+
+- When Discord refuses the size (HTTP 413, `40005` or `50045`), the files are sent in as few
+  messages as possible of at most 25 MiB; a larger single file goes alone. A refused total is
+  remembered per server for 24 hours, for totals of at least that size.
+- A file Discord refuses even alone becomes a warning line in its place.
+- The log has the total size and Discord's answer ("Discord accepted a board upload", "Discord
+  refused a board upload as too large").
+
+A message is never posted twice. Each has a nonce derived from its content (`enforce_nonce`), and
+an attempt is recorded before it is made. After a timeout, a lost connection or a restart the post
+answers `502 discord_error`; the repeated post first looks for the message in the channel, and
+messages of the post that were already sent are skipped. An upload that got no answer in 3 tries
+and 10 minutes is split or replaced by a warning line, so it can't block the board.
+
+Files are streamed from disk (never held in memory), with a timeout of 60 s plus 2 s per MiB.
+Staged files are deleted once the post is sent.
 
 ### 8.7 Storage and lifecycle
 
@@ -751,5 +774,8 @@ Control routes (no auth):
 - `POST /harness/detach { channelId }` → `{ ok, replies }`.
 - `POST /harness/delete-channel { channelId }` → `{ ok }`.
 - `POST /harness/expire-cdn { attachmentId }` → `{ ok }`; that CDN URL then answers 404.
+- `POST /harness/discord { uploadLimitBytes?, refuseOver?: bytes|null, loseSends?, loseAnswers? }` →
+  `{ ok }`: how the fake Discord treats uploads (per-file limit, 40005 above a message total, lost
+  connections before or after the message was created).
 - `GET /harness/channel/:channelId` → `{ channelId, messages }` in posting order. Each message is
   `{ id, content, author, fromFelicity, replyTo, url, reactions: [{ emoji, me }], attachments: [{ filename, contentType, size, sha256 }] }`.

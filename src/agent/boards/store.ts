@@ -892,6 +892,66 @@ export class BoardStore {
     return row ? (JSON.parse(row.message_ids) as string[]) : [];
   }
 
+  // ---- sends in progress (never post twice) --------------------------------
+
+  /** One Discord message of a post, by its content-derived nonce. */
+  send(nonce: string):
+    | {
+        messageId: string | null;
+        url: string | null;
+        tries: number;
+        startedAt: number;
+      }
+    | undefined {
+    return this.db
+      .prepare(
+        `SELECT message_id AS messageId, url, tries, started_at AS startedAt
+         FROM board_sends WHERE nonce = ?`,
+      )
+      .get(nonce) as ReturnType<BoardStore['send']>;
+  }
+
+  /** Written before the message goes out: without a message id its outcome is unknown. */
+  beginSend(nonce: string, linkId: string, seq: number, now: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_sends (nonce, link_id, seq, tries, started_at) VALUES (?, ?, ?, 1, ?)
+         ON CONFLICT(nonce) DO UPDATE SET tries = tries + 1`,
+      )
+      .run(nonce, linkId, seq, now);
+  }
+
+  finishSend(nonce: string, message: { id: string; url: string }): void {
+    this.db
+      .prepare('UPDATE board_sends SET message_id = ?, url = ? WHERE nonce = ?')
+      .run(message.id, message.url, nonce);
+  }
+
+  forgetSend(nonce: string): void {
+    this.db.prepare('DELETE FROM board_sends WHERE nonce = ?').run(nonce);
+  }
+
+  deleteOldSends(cutoff: number): void {
+    this.db.prepare('DELETE FROM board_sends WHERE started_at < ?').run(cutoff);
+  }
+
+  /** The smallest message total Discord refused in this server since `since`. */
+  refusedBytes(guildId: string, since: number): number | undefined {
+    const row = this.db
+      .prepare('SELECT bytes FROM board_refusals WHERE guild_id = ? AND at > ?')
+      .get(guildId, since) as { bytes: number } | undefined;
+    return row?.bytes;
+  }
+
+  setRefusedBytes(guildId: string, bytes: number, now: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO board_refusals (guild_id, bytes, at) VALUES (?, ?, ?)
+         ON CONFLICT(guild_id) DO UPDATE SET bytes = excluded.bytes, at = excluded.at`,
+      )
+      .run(guildId, bytes, now);
+  }
+
   // ---- notices (rate-limited replies) -------------------------------------
 
   /** True when `key` may fire now; records it. */

@@ -82,32 +82,6 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
   }
 }
 
-function tooLarge(limit: number): ApiError {
-  return new ApiError(
-    413,
-    'payload_too_large',
-    `Request body over ${limit >= 1024 * 1024 ? `${limit / 1024 / 1024} MiB` : `${limit / 1024} KiB`}`,
-  );
-}
-
-/** Raw body of a route with its own limit (board image staging, 8 MiB). */
-async function readRawBody(
-  request: IncomingMessage,
-  limit: number,
-): Promise<Buffer> {
-  const declared = Number(request.headers['content-length'] ?? 0);
-  if (declared > limit) throw tooLarge(limit);
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    const buffer = chunk as Buffer;
-    size += buffer.length;
-    if (size > limit) throw tooLarge(limit);
-    chunks.push(buffer);
-  }
-  return Buffer.concat(chunks);
-}
-
 export function createAgentServer(options: AgentServerOptions): Server {
   const {
     router,
@@ -176,12 +150,11 @@ export function createAgentServer(options: AgentServerOptions): Server {
         throw new ApiError(405, 'method_not_allowed', 'Method not allowed');
       }
       route = url.pathname;
-      const rawLimit = match.options.rawBodyLimit;
-      let rawBody: Buffer | undefined;
+      // A streaming handler reads the body itself, so it can refuse a file from its
+      // headers alone; Node drains whatever a handler leaves unread.
+      const streamed = match.options.streamBody === true;
       let body: unknown;
-      if (rawLimit !== undefined)
-        rawBody = await readRawBody(request, rawLimit);
-      else
+      if (!streamed)
         body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)
           ? await readBody(request)
           : (request.resume(), undefined);
@@ -195,7 +168,7 @@ export function createAgentServer(options: AgentServerOptions): Server {
         body,
         signal: controller.signal,
         headers: request.headers,
-        ...(rawBody ? { rawBody } : {}),
+        ...(streamed ? { stream: request } : {}),
       });
     })()
       .catch((error: unknown) => {
@@ -219,7 +192,8 @@ export function createAgentServer(options: AgentServerOptions): Server {
         );
       });
   });
-  server.requestTimeout = 60_000;
+  // A 100 MiB board video must fit in this, also over a slow uplink.
+  server.requestTimeout = 15 * 60_000;
   server.headersTimeout = 15_000;
   server.keepAliveTimeout = 5_000;
   server.maxHeadersCount = 50;

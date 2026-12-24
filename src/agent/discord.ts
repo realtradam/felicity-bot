@@ -1,8 +1,10 @@
+import { openAsBlob } from 'node:fs';
 import {
   ChannelType,
   DiscordAPIError,
   MessageFlags,
   PermissionFlagsBits,
+  REST,
   Routes,
   ThreadAutoArchiveDuration,
 } from 'discord.js';
@@ -16,6 +18,7 @@ import type {
   MessageEditOptions,
   PermissionResolvable,
 } from 'discord.js';
+import { Agent } from 'undici';
 import { ApiError, notFound } from './http.js';
 
 export type ChannelKind =
@@ -83,10 +86,11 @@ export interface SentMessage {
   url: string;
 }
 
-/** A file Felicity uploads with a message (board images, IMG-A). */
+/** A file Felicity uploads with a message (board images and videos), read from disk. */
 export interface OutgoingFile {
   name: string;
-  data: Buffer;
+  path: string;
+  size: number;
   contentType: string;
 }
 
@@ -94,6 +98,8 @@ export interface SendOptions {
   replyTo?: string | undefined;
   suppressEmbeds?: boolean;
   files?: OutgoingFile[];
+  /** At most 25 characters. Discord answers a repeat with the message it already has. */
+  nonce?: string;
 }
 
 export interface MessageQuery {
@@ -115,6 +121,8 @@ export interface AgentDiscord {
   user(): { id: string; username: string } | null;
   guilds(): GuildInfo[];
   guild(guildId: string): GuildInfo;
+  /** Largest file Discord accepts from Felicity in this server, in bytes. */
+  uploadLimit(guildId: string): number;
   guildChannels(guildId: string): Promise<ChannelInfo[]>;
   cachedChannels(): ChannelInfo[];
   channel(channelId: string): Promise<ChannelInfo>;
@@ -191,16 +199,43 @@ const PERMISSION_NAMES: Record<string, string> = {
   ManageThreads: 'Manage Threads',
 };
 
+/** Discord refused a message because of its size: nothing was posted. */
+export class UploadTooLargeError extends ApiError {
+  constructor(
+    /** `file`: one file is over its limit; `request`: Discord did not say which. */
+    readonly scope: 'file' | 'request',
+    readonly discordStatus: number,
+    readonly discordCode: string,
+  ) {
+    super(502, 'discord_error', 'Discord rejected an attachment as too large');
+  }
+}
+
+const MIB = 1024 * 1024;
+
+/**
+ * Discord's per-file upload limit for a bot in a server: 20 MiB, 50 MB from boost level 2
+ * and 100 MB at level 3 (docs.discord.com/developers/reference#uploading-files).
+ */
+export function uploadLimitForTier(premiumTier: number): number {
+  return (premiumTier >= 3 ? 100 : premiumTier === 2 ? 50 : 20) * MIB;
+}
+
+/** 60 s plus 2 s per MiB: about 0.5 MiB/s in the worst case. */
+export function uploadTimeoutMs(bytes: number): number {
+  return Math.min(60_000 + Math.ceil(bytes / MIB) * 2_000, 30 * 60_000);
+}
+
 /** Translate discord.js REST failures into API errors without leaking request details. */
 export function mapDiscordError(error: unknown, what: string): never {
   if (error instanceof ApiError) throw error;
   if (error instanceof DiscordAPIError) {
     const code = Number(error.code);
-    if (code === 40005)
-      throw new ApiError(
-        502,
-        'discord_error',
-        'Discord rejected an attachment as too large',
+    if (error.status === 413 || code === 40005 || code === 50045)
+      throw new UploadTooLargeError(
+        code === 50045 ? 'file' : 'request',
+        error.status,
+        String(error.code ?? 'none').slice(0, 20),
       );
     if ([10003, 10004, 10008, 10013].includes(code))
       throw notFound(`${what} not found or not visible to Felicity`);
@@ -294,6 +329,9 @@ const compareIds = (a: string, b: string) =>
   BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
 
 export class DiscordAdapter implements AgentDiscord {
+  /** Own REST client for file uploads (long timeout, no blind repeats). */
+  private uploads?: REST;
+
   constructor(private readonly client: Client) {}
 
   ready() {
@@ -339,6 +377,12 @@ export class DiscordAdapter implements AgentDiscord {
 
   guild(guildId: string) {
     return this.guildInfo(this.rawGuild(guildId));
+  }
+
+  uploadLimit(guildId: string) {
+    return uploadLimitForTier(
+      this.client.guilds.cache.get(guildId)?.premiumTier ?? 0,
+    );
   }
 
   private async me(guild: Guild): Promise<GuildMember> {
@@ -532,6 +576,68 @@ export class DiscordAdapter implements AgentDiscord {
     }
   }
 
+  /**
+   * Post a message with files. The files are streamed from disk instead of being held in
+   * memory, with a timeout that fits their size (discord.js allows 15 s for everything),
+   * and without automatic repeats: the caller knows how to repeat safely.
+   */
+  private async upload(
+    channelId: string,
+    guildId: string,
+    content: string,
+    options: SendOptions,
+    files: OutgoingFile[],
+  ): Promise<SentMessage> {
+    this.uploads ??= new REST({
+      ...(this.client.options.rest?.api
+        ? { api: this.client.options.rest.api }
+        : {}),
+      retries: 0,
+      timeout: 30 * 60_000,
+      // A slow upload must not end at undici's default of five minutes.
+      agent: new Agent({ headersTimeout: 30 * 60_000 }),
+      hashSweepInterval: 0,
+      handlerSweepInterval: 0,
+    });
+    this.uploads.setToken(this.client.token ?? '');
+    const form = new FormData();
+    form.append(
+      'payload_json',
+      JSON.stringify({
+        content,
+        allowed_mentions: { parse: [], replied_user: false },
+        ...(options.nonce ? { nonce: options.nonce, enforce_nonce: true } : {}),
+        ...(options.replyTo
+          ? {
+              message_reference: {
+                message_id: options.replyTo,
+                fail_if_not_exists: false,
+              },
+            }
+          : {}),
+        ...(options.suppressEmbeds
+          ? { flags: MessageFlags.SuppressEmbeds }
+          : {}),
+        attachments: files.map((file, id) => ({ id, filename: file.name })),
+      }),
+    );
+    let bytes = 0;
+    for (const [index, file] of files.entries()) {
+      bytes += file.size;
+      form.append(
+        `files[${index}]`,
+        await openAsBlob(file.path, { type: file.contentType }),
+        file.name,
+      );
+    }
+    const sent = (await this.uploads.post(Routes.channelMessages(channelId), {
+      body: form,
+      passThroughBody: true,
+      signal: AbortSignal.timeout(uploadTimeoutMs(bytes)),
+    })) as { id: string };
+    return { id: sent.id, url: `${channelUrl(guildId, channelId)}/${sent.id}` };
+  }
+
   async send(channelId: string, content: string, options: SendOptions = {}) {
     const { channel } = await this.withMe(channelId);
     const target = this.messageChannel(channel);
@@ -545,13 +651,19 @@ export class DiscordAdapter implements AgentDiscord {
         failIfNotExists: false,
       };
     if (options.suppressEmbeds) payload.flags = MessageFlags.SuppressEmbeds;
-    if (options.files?.length)
-      payload.files = options.files.map((file) => ({
-        attachment: file.data,
-        name: file.name,
-        contentType: file.contentType,
-      }));
+    if (options.nonce) {
+      payload.nonce = options.nonce;
+      payload.enforceNonce = true;
+    }
     try {
+      if (options.files?.length)
+        return await this.upload(
+          channelId,
+          channel.guild.id,
+          content,
+          options,
+          options.files,
+        );
       const sent = await target.send(payload);
       return { id: sent.id, url: sent.url };
     } catch (error) {
