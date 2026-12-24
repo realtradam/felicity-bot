@@ -48,7 +48,7 @@ await listen(server, 0, "127.0.0.1");
 const base = `http://127.0.0.1:${server.address().port}/v1/health`;
 if ((await fetch(base)).status !== 401) throw new Error("Agent API must require a token");
 const health = await fetch(base, { headers: { authorization: "Bearer smoke-only" } });
-if (health.status !== 200 || (await health.json()).contractVersion !== "1.1") throw new Error("Agent API health unavailable");
+if (health.status !== 200 || (await health.json()).contractVersion !== "1.2") throw new Error("Agent API health unavailable");
 controller.abort();
 await closeServer(server);
 typing.close();
