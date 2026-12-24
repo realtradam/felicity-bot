@@ -41,13 +41,27 @@ function send(response: ServerResponse, result: ApiResponse) {
     return;
   }
   const body = JSON.stringify(result.body);
-  response
-    .writeHead(result.status, {
-      ...headers,
-      'content-type': 'application/json; charset=utf-8',
-      'content-length': Buffer.byteLength(body),
-    })
-    .end(body);
+  response.writeHead(result.status, {
+    ...headers,
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  });
+  const request = response.req;
+  if (request.complete || request.destroyed) {
+    response.end(body);
+    return;
+  }
+  // A file refused from its headers: ending now would close a `Connection: close` socket
+  // with unread data, and the reset would destroy this answer before a client that is
+  // still sending reads it. The whole answer goes out now, the rest is read and dropped.
+  response.write(body);
+  const end = () => {
+    response.end();
+  };
+  request.once('end', end);
+  request.once('error', end);
+  request.once('close', end);
+  request.resume();
 }
 
 function errorResponse(error: ApiError): ApiResponse {

@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- loose JSON assertions */
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import type { Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Client } from 'discord.js';
@@ -1501,6 +1501,34 @@ describe('board videos', () => {
     expect(readdirSync(join(h.dir, 'board-files/out', linkId, '1'))).toEqual([
       '0',
     ]);
+  });
+
+  it('answers a client that is still sending a refused file', async () => {
+    const linkId = await attached();
+    const { hostname, port } = new URL(h.base);
+    const socket = connect(Number(port), hostname);
+    const chunks: Buffer[] = [];
+    let failure = '';
+    socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+    socket.on('error', (error) => {
+      failure = error.message;
+    });
+    const closed = new Promise((resolve) => socket.once('close', resolve));
+    socket.write(
+      `PUT /v1/boards/links/${linkId}/posts/1/files/0 HTTP/1.1\r\nHost: x\r\n` +
+        `Connection: close\r\nAuthorization: Bearer ${BOARDS}\r\n` +
+        `X-Filename: v.mp4\r\nContent-Type: video/mp4\r\nContent-Length: ${24 * MIB}\r\n\r\n`,
+    );
+    // In steps, so the answer is ready long before the last byte is sent.
+    for (let sent = 0; sent < 24 && !socket.destroyed; sent++) {
+      socket.write(Buffer.alloc(MIB));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await closed;
+    expect(failure).toBe('');
+    const answer = Buffer.concat(chunks).toString();
+    expect(answer).toContain('HTTP/1.1 413');
+    expect(answer).toContain(`"limitBytes":${20 * MIB}`);
   });
 
   it('splits only after a refusal and remembers it for a day', async () => {
