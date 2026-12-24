@@ -123,6 +123,22 @@ describe('A7 schema 2 migration', () => {
     ]);
   });
 
+  it('adds the upload tables to a database already at version 2', () => {
+    const file = tempFile();
+    const first = open(file);
+    first.boards.ensureClient('i_ab12', 'i_ab12', 5);
+    first.store.close();
+    const raw = new Database(file);
+    raw.exec('DROP TABLE board_sends; DROP TABLE board_refusals;');
+    expect(raw.pragma('user_version', { simple: true })).toBe(2);
+    raw.close();
+    const { boards } = open(file);
+    expect(boards.refusedBytes('1', 0)).toBeUndefined();
+    boards.beginSend('nonce', 'l_0123456789abcdef', 7, 10);
+    expect(boards.send('nonce')?.tries).toBe(1);
+    expect(boards.clients()).toHaveLength(1);
+  });
+
   it('refuses a database written by a newer Felicity', () => {
     const file = tempFile();
     const raw = new Database(file);

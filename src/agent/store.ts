@@ -122,7 +122,8 @@ export class AgentStore {
             'Agent database was created by a newer Felicity version',
           );
         if (version === 0) this.createV1();
-        if (version < 2) this.createV2();
+        // Always: databases already at version 2 may predate tables added to it later.
+        this.createV2();
         this.db.pragma('user_version = 2');
       })
       .immediate();
